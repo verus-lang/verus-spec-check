@@ -204,6 +204,20 @@ cargo test                                                 # run tests
 
 Environment variables to tune kani include `VERUS_SPEC_CHECK_KANI_TIMEOUT=<secs>` caps the kani run, and `VERUS_SPEC_CHECK_KANI_QUIET=1` routes the report to stderr.
 
+Kani unrolls loops and recursion. When the code under test loops or recurses, e.g. a
+recursive spec fn, bound the unrolling with `unwind = N`, which the harness carries as
+`#[kani::unwind(N)]`:
+
+```rust
+#[vcheck(mode = "kani", unwind = 34)]
+pub assume_specification[u32::trailing_zeros](i: u32) -> (r: u32)
+    ensures r == tz(i),
+;
+```
+
+Kani checks that the bound suffices: if a loop or recursion needs more than `N`
+iterations, the harness fails with an unwinding assertion instead of passing.
+
 ### Opaque types with uninterpreted views
 Some specifications are stated over an opaque type (e.g. a bignum from an external crate)
 through an `uninterp` view function. verus-spec-check can neither sample the opaque type

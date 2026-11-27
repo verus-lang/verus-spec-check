@@ -36,6 +36,8 @@ pub struct TargetConfig {
     pub backend: crate::vcheck_attr::VcheckBackend,
     /// `None` on the proptest backend; both modes emit identical code.
     pub bolero_mode: Option<crate::vcheck_attr::VcheckBoleroMode>,
+    /// `#[vcheck(mode = "kani", ...)]` options, emitted as Kani attributes on the harness.
+    pub kani: crate::vcheck_attr::KaniOptions,
     /// Only here as an inline-assert context; no regular `vcheck_<fn>` harness.
     pub skip_regular_harness: bool,
 }
@@ -47,6 +49,7 @@ impl TargetConfig {
             miri_skip: attr::vcheck_miri_mode_from_attrs(attrs).should_skip_under_miri(),
             backend: attr::vcheck_backend_from_attrs(attrs),
             bolero_mode: attr::vcheck_bolero_mode_from_attrs(attrs),
+            kani: attr::vcheck_kani_options_from_attrs(attrs),
             skip_regular_harness: attr::attrs_have_skip_regular_harness_sentinel(attrs),
         }
     }

@@ -571,7 +571,13 @@ pub fn emit_harness_with_flavor(
         target.config().bolero_mode,
         Some(crate::vcheck_attr::VcheckBoleroMode::Kani)
     ) {
-        quote! { #[cfg_attr(kani, kani::proof)] }
+        match target.config().kani.unwind {
+            Some(n) => {
+                let n = proc_macro2::Literal::u32_unsuffixed(n);
+                quote! { #[cfg_attr(kani, kani::proof)] #[cfg_attr(kani, kani::unwind(#n))] }
+            }
+            None => quote! { #[cfg_attr(kani, kani::proof)] },
+        }
     } else {
         TokenStream2::new()
     };

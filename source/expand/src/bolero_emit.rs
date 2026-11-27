@@ -712,6 +712,33 @@ mod bolero_emit_tests {
             text.contains("cfg_attr (kani , kani :: proof)"),
             "kani harness must carry #[cfg_attr(kani, kani::proof)]: {text}"
         );
+        assert!(
+            !text.contains("kani :: unwind"),
+            "no unwinding bound without `unwind = N`: {text}"
+        );
+    }
+
+    #[test]
+    fn expand_mode_kani_unwind_emits_unwind_attr() {
+        // `#[vcheck(mode = "kani", unwind = N)]` (recovered from its sentinel) bounds the
+        // harness's loops and recursion: `#[cfg_attr(kani, kani::unwind(N))]`
+        let input: TokenStream2 = quote! {
+            #[verifier::external_body]
+            #[doc = "verus_spec_check::backend = bolero"]
+            #[doc = "verus_spec_check::bolero::mode = kani"]
+            #[doc = "verus_spec_check::kani::unwind = 34"]
+            pub exec fn __vcheck_assume_double(x: u32) -> (r: u32)
+                requires x <= u32::MAX / 2,
+                ensures r == x + x,
+            {
+                x + x
+            }
+        };
+        let text = Into::<TokenStream2>::into(expand(input.into(), false)).to_string();
+        assert!(
+            text.contains("cfg_attr (kani , kani :: unwind (34))"),
+            "kani harness must carry #[cfg_attr(kani, kani::unwind(34))]: {text}"
+        );
     }
 
     /// Requires use `kani::assume` under kani, else skip and count, with a vacuity check.

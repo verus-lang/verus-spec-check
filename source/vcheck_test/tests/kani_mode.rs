@@ -74,3 +74,37 @@ test_bolero_one_file! {
         }
     } => HarnessOutcome::Pass { harnesses: 1 }
 }
+
+// `unwind = N` bounds the loop; 6 iterations need a bound of 7.
+test_kani_one_file! {
+    #[test] kani_unwind_bounds_loop vcheck_code! {
+        #[vcheck(mode = "kani", unwind = 7)]
+        fn count_up(x: u8) -> (r: u8)
+            requires x <= 6,
+            ensures r == x,
+        {
+            let mut r = 0u8;
+            while r < x {
+                r += 1;
+            }
+            r
+        }
+    } => KaniOutcome::Proves
+}
+
+// A bound that is too small fails the unwinding assertion instead of passing.
+test_kani_one_file! {
+    #[test] kani_unwind_too_small_fails vcheck_code! {
+        #[vcheck(mode = "kani", unwind = 3)]
+        fn count_up_short(x: u8) -> (r: u8)
+            requires x <= 6,
+            ensures r == x,
+        {
+            let mut r = 0u8;
+            while r < x {
+                r += 1;
+            }
+            r
+        }
+    } => KaniOutcome::Refutes
+}

@@ -7,6 +7,7 @@ pub const ASSUME_SPEC_TARGET_DOC_PREFIX: &str = "verus_spec_check::assume_spec_t
 pub const ASSUME_SPEC_TYPE_PARAMS_DOC_PREFIX: &str = "verus_spec_check::assume_spec_type_params = ";
 pub const MIRI_MODE_DOC_PREFIX: &str = "verus_spec_check::miri::mode = ";
 pub const SKIP_REGULAR_HARNESS_DOC: &str = "verus_spec_check::skip_regular_harness";
+pub const KANI_OPTION_DOC_PREFIX: &str = "verus_spec_check::kani::";
 
 /// `Skip` emits `#[cfg_attr(miri, ignore)]`; `Auto` currently behaves like `Run`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -164,6 +165,68 @@ pub fn marker_string_value(attr: &Attribute, key: &str) -> Option<String> {
     None
 }
 
+/// Extract the value of a `key = <integer>` pair from a `#[vcheck(...)]` attribute's
+/// token stream, as for [`marker_string_value`]. Returns `None` for a missing key or a
+/// right-hand side that is not an integer literal that fits `u32`.
+pub fn marker_u32_value(attr: &Attribute, key: &str) -> Option<u32> {
+    let tokens = match &attr.meta {
+        Meta::List(list) => list.tokens.clone(),
+        _ => return None,
+    };
+    let mut iter = tokens.into_iter().peekable();
+    while let Some(tt) = iter.next() {
+        if let proc_macro2::TokenTree::Ident(id) = &tt {
+            if id == key {
+                if let Some(proc_macro2::TokenTree::Punct(p)) = iter.peek() {
+                    if p.as_char() == '=' {
+                        let _ = iter.next();
+                        if let Some(proc_macro2::TokenTree::Literal(lit)) = iter.next() {
+                            let tt = proc_macro2::TokenTree::Literal(lit);
+                            return verus_syn::parse2::<verus_syn::LitInt>(tt.into())
+                                .ok()
+                                .and_then(|n| n.base10_parse().ok());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The options of a Kani harness, from `#[vcheck(mode = "kani", ...)]`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KaniOptions {
+    /// `unwind = N`: the bound on loop iterations and recursion depth that Kani uses for
+    /// the harness (`#[kani::unwind(N)]`). Kani's unwinding assertions check that the bound
+    /// suffices, so a harness whose loops or recursion need more fails instead of passing.
+    pub unwind: Option<u32>,
+}
+
+impl KaniOptions {
+    /// The options as `(key, value)` pairs
+    fn entries(&self) -> [(&'static str, Option<u32>); 1] {
+        [("unwind", self.unwind)]
+    }
+
+    fn set(&mut self, key: &str, value: u32) {
+        if key == "unwind" {
+            self.unwind = Some(value);
+        }
+    }
+}
+
+/// The Kani options of a `#[vcheck(...)]` attribute
+pub fn parse_marker_kani_options(attr: &Attribute) -> KaniOptions {
+    let mut options = KaniOptions::default();
+    for (key, _) in options.entries() {
+        if let Some(n) = marker_u32_value(attr, key) {
+            options.set(key, n);
+        }
+    }
+    options
+}
+
 /// `mode` takes precedence over the legacy `backend` key; unknown values yield `Proptest`.
 pub fn parse_marker_backend(attr: &Attribute) -> VcheckBackend {
     if let Some(m) = marker_string_value(attr, "mode") {
@@ -222,6 +285,24 @@ pub fn vcheck_bolero_mode_from_attrs(attrs: &[Attribute]) -> Option<VcheckBolero
 
 pub fn item_vcheck_bolero_mode(item: &Item) -> Option<VcheckBoleroMode> {
     item_attrs(item).and_then(|a| vcheck_bolero_mode_from_attrs(a))
+}
+
+pub fn vcheck_kani_options_from_attrs(attrs: &[Attribute]) -> KaniOptions {
+    kani_options_from_doc_sentinels(attrs).unwrap_or_else(|| {
+        attrs
+            .iter()
+            .find(|a| attr_is(a, "vcheck"))
+            .map(parse_marker_kani_options)
+            .unwrap_or_default()
+    })
+}
+
+pub fn item_vcheck_kani_options(item: &Item) -> KaniOptions {
+    item_attrs(item).map(|a| vcheck_kani_options_from_attrs(a)).unwrap_or_default()
+}
+
+pub fn impl_fn_vcheck_kani_options(f: &verus_syn::ImplItemFn) -> KaniOptions {
+    vcheck_kani_options_from_attrs(&f.attrs)
 }
 
 pub fn impl_fn_vcheck_bolero_mode(f: &verus_syn::ImplItemFn) -> Option<VcheckBoleroMode> {
@@ -303,6 +384,65 @@ pub fn stamp_bolero_mode_sentinel_on_attrs(
     let doc_value = format!("{BOLERO_MODE_DOC_PREFIX}{token}");
     let attr: Attribute = verus_syn::parse_quote! { #[doc = #doc_value] };
     attrs.push(attr);
+}
+
+/// Stamp a `#[doc = "verus_spec_check::kani::<key> = <N>"]` sentinel on the item for each
+/// Kani option its `#[vcheck(...)]` gives, so that they survive the strip of the
+/// `#[vcheck]` attribute.
+pub fn stamp_kani_options_sentinel_item(item: &mut Item) {
+    let options = item_vcheck_kani_options(item);
+    stamp_kani_options_sentinel_on_attrs(item_attrs_mut(item), options);
+}
+
+/// Same as [`stamp_kani_options_sentinel_item`] but for impl-fn items.
+pub fn stamp_kani_options_sentinel_impl_fn(f: &mut verus_syn::ImplItemFn) {
+    let options = impl_fn_vcheck_kani_options(f);
+    stamp_kani_options_sentinel_on_attrs(Some(&mut f.attrs), options);
+}
+
+fn stamp_kani_options_sentinel_on_attrs(attrs: Option<&mut Vec<Attribute>>, options: KaniOptions) {
+    let Some(attrs) = attrs else {
+        return;
+    };
+    if kani_options_from_doc_sentinels(attrs).is_some() {
+        return;
+    }
+    for (key, value) in options.entries() {
+        if let Some(n) = value {
+            let doc_value = format!("{KANI_OPTION_DOC_PREFIX}{key} = {n}");
+            let attr: Attribute = verus_syn::parse_quote! { #[doc = #doc_value] };
+            attrs.push(attr);
+        }
+    }
+}
+
+/// Recover the Kani options from their doc-comment sentinels. Returns `None` when there
+/// is no sentinel.
+pub fn kani_options_from_doc_sentinels(attrs: &[Attribute]) -> Option<KaniOptions> {
+    let mut found = None;
+    for a in attrs {
+        let Meta::NameValue(mnv) = &a.meta else {
+            continue;
+        };
+        if !mnv.path.get_ident().map(|id| id == "doc").unwrap_or(false) {
+            continue;
+        }
+        if let Expr::Lit(lit) = &mnv.value {
+            if let verus_syn::Lit::Str(s) = &lit.lit {
+                let v = s.value();
+                let Some(rest) = v.strip_prefix(KANI_OPTION_DOC_PREFIX) else {
+                    continue;
+                };
+                let Some((key, n)) = rest.split_once(" = ") else {
+                    continue;
+                };
+                if let Ok(n) = n.parse() {
+                    found.get_or_insert_with(KaniOptions::default).set(key, n);
+                }
+            }
+        }
+    }
+    found
 }
 
 pub fn bolero_mode_from_doc_sentinel(attrs: &[Attribute]) -> Option<VcheckBoleroMode> {
@@ -631,8 +771,9 @@ mod assume_spec_target_sentinel_tests {
 mod mode_tests {
     use super::{
         item_vcheck_backend, item_vcheck_bolero_mode, parse_marker_backend, parse_marker_bolero_mode,
-        stamp_backend_sentinel_item, stamp_bolero_mode_sentinel_item, strip_attr_item, VcheckBackend,
-        VcheckBoleroMode,
+        parse_marker_kani_options, stamp_backend_sentinel_item, stamp_bolero_mode_sentinel_item,
+        stamp_kani_options_sentinel_item, strip_attr_item, item_vcheck_kani_options, KaniOptions,
+        VcheckBackend, VcheckBoleroMode,
     };
     use verus_syn::parse_quote;
 
@@ -655,6 +796,31 @@ mod mode_tests {
         let attr: verus_syn::Attribute = parse_quote! { #[vcheck(mode = "kani")] };
         assert_eq!(parse_marker_backend(&attr), VcheckBackend::Bolero);
         assert_eq!(parse_marker_bolero_mode(&attr), Some(VcheckBoleroMode::Kani));
+        assert_eq!(parse_marker_kani_options(&attr), KaniOptions::default());
+    }
+
+    #[test]
+    fn mode_kani_with_unwind() {
+        let attr: verus_syn::Attribute =
+            parse_quote! { #[vcheck(mode = "kani", T = u8, unwind = 34)] };
+        assert_eq!(parse_marker_bolero_mode(&attr), Some(VcheckBoleroMode::Kani));
+        assert_eq!(parse_marker_kani_options(&attr).unwind, Some(34));
+        let suffixed: verus_syn::Attribute =
+            parse_quote! { #[vcheck(mode = "kani", unwind = 34u32)] };
+        assert_eq!(parse_marker_kani_options(&suffixed).unwind, Some(34));
+        let bad: verus_syn::Attribute = parse_quote! { #[vcheck(mode = "kani", unwind = "x")] };
+        assert_eq!(parse_marker_kani_options(&bad).unwind, None);
+    }
+
+    #[test]
+    fn kani_options_survive_the_vcheck_strip() {
+        let mut item: verus_syn::Item = parse_quote! {
+            #[vcheck(mode = "kani", unwind = 34)]
+            fn f(x: u32) -> (r: u32) ensures r == x { x }
+        };
+        stamp_kani_options_sentinel_item(&mut item);
+        strip_attr_item(&mut item, "vcheck");
+        assert_eq!(item_vcheck_kani_options(&item).unwind, Some(34));
     }
 
     #[test]
