@@ -108,3 +108,19 @@ test_kani_one_file! {
         }
     } => KaniOutcome::Refutes
 }
+
+// `collection_max = N` bounds the generated `Vec`, so `unwind` can stay small.
+test_kani_one_file! {
+    #[test] kani_collection_max_bounds_vec vcheck_code! {
+        #[vcheck(mode = "kani", unwind = 6, collection_max = 4)]
+        fn count_elems(v: Vec<u8>) -> (r: usize)
+            ensures r == v.len(),
+        {
+            let mut r = 0usize;
+            while r < v.len() {
+                r += 1;
+            }
+            r
+        }
+    } => KaniOutcome::Proves
+}

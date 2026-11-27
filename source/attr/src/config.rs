@@ -201,17 +201,23 @@ pub struct KaniOptions {
     /// the harness (`#[kani::unwind(N)]`). Kani's unwinding assertions check that the bound
     /// suffices, so a harness whose loops or recursion need more fails instead of passing.
     pub unwind: Option<u32>,
+    /// `collection_max = N`: the upper bound of the lengths of the collections that the
+    /// harness generates under Kani, instead of `DEFAULT_COLLECTION_MAX`. Kani then checks
+    /// the contract for all collections up to that length.
+    pub collection_max: Option<u32>,
 }
 
 impl KaniOptions {
     /// The options as `(key, value)` pairs
-    fn entries(&self) -> [(&'static str, Option<u32>); 1] {
-        [("unwind", self.unwind)]
+    fn entries(&self) -> [(&'static str, Option<u32>); 2] {
+        [("unwind", self.unwind), ("collection_max", self.collection_max)]
     }
 
     fn set(&mut self, key: &str, value: u32) {
-        if key == "unwind" {
-            self.unwind = Some(value);
+        match key {
+            "unwind" => self.unwind = Some(value),
+            "collection_max" => self.collection_max = Some(value),
+            _ => {}
         }
     }
 }
@@ -815,12 +821,15 @@ mod mode_tests {
     #[test]
     fn kani_options_survive_the_vcheck_strip() {
         let mut item: verus_syn::Item = parse_quote! {
-            #[vcheck(mode = "kani", unwind = 34)]
+            #[vcheck(mode = "kani", unwind = 34, collection_max = 4)]
             fn f(x: u32) -> (r: u32) ensures r == x { x }
         };
         stamp_kani_options_sentinel_item(&mut item);
         strip_attr_item(&mut item, "vcheck");
-        assert_eq!(item_vcheck_kani_options(&item).unwind, Some(34));
+        assert_eq!(
+            item_vcheck_kani_options(&item),
+            KaniOptions { unwind: Some(34), collection_max: Some(4) }
+        );
     }
 
     #[test]

@@ -739,6 +739,33 @@ mod bolero_emit_tests {
             text.contains("cfg_attr (kani , kani :: unwind (34))"),
             "kani harness must carry #[cfg_attr(kani, kani::unwind(34))]: {text}"
         );
+        assert!(
+            !text.contains("__set_collection_max"),
+            "no collection bound without `collection_max = N`: {text}"
+        );
+    }
+
+    #[test]
+    fn expand_mode_kani_collection_max_sets_bound() {
+        // `#[vcheck(mode = "kani", collection_max = N)]` (recovered from its sentinel) sets
+        // the bound of the generated collections, under Kani only, before the generators
+        // are built
+        let input: TokenStream2 = quote! {
+            #[verifier::external_body]
+            #[doc = "verus_spec_check::backend = bolero"]
+            #[doc = "verus_spec_check::bolero::mode = kani"]
+            #[doc = "verus_spec_check::kani::collection_max = 4"]
+            pub exec fn __vcheck_assume_first(v: Vec<u8>) -> (r: usize)
+                ensures r == v.len(),
+            {
+                v.len()
+            }
+        };
+        let text = Into::<TokenStream2>::into(expand(input.into(), false)).to_string();
+        let set = "# [cfg (kani)] :: verus_spec_check :: bolero_gen :: __set_collection_max (4) ;";
+        let at = text.find(set).unwrap_or_else(|| panic!("missing `{set}`: {text}"));
+        let generator = text.find("with_generator").expect("a bolero harness");
+        assert!(at < generator, "the bound must be set before the generators: {text}");
     }
 
     /// Requires use `kani::assume` under kani, else skip and count, with a vacuity check.

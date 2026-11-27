@@ -581,6 +581,22 @@ pub fn emit_harness_with_flavor(
     } else {
         TokenStream2::new()
     };
+    // `collection_max = N` bounds the lengths of the collections that the generators of a
+    // Kani harness produce, so it is set before the harness builds them. Kani checks each
+    // harness on its own, so the bound does not leak into other harnesses; outside Kani,
+    // where the harnesses share a process, it is not set.
+    let kani_preamble: TokenStream2 = match target.config().kani.collection_max {
+        Some(n)
+            if matches!(
+                target.config().bolero_mode,
+                Some(crate::vcheck_attr::VcheckBoleroMode::Kani)
+            ) =>
+        {
+            let n = proc_macro2::Literal::usize_unsuffixed(n as usize);
+            quote! { #[cfg(kani)] ::verus_spec_check::bolero_gen::__set_collection_max(#n); }
+        }
+        _ => TokenStream2::new(),
+    };
 
     // Ghost/tracked params have no runtime value; reject with a clear diagnostic.
     for p in &sig.inputs {
@@ -1479,6 +1495,7 @@ from uninitialized memory."
                     #[test]
                     #miri_ignore_attr
                     fn #vcheck_fn_name() {
+                        #kani_preamble
                         #bolero_check_body
                     }
                 }
@@ -1790,6 +1807,7 @@ from uninitialized memory."
                 #[test]
                 #miri_ignore_attr
                 fn #test_name() {
+                    #kani_preamble
                     #bolero_vacuity_statics
                     ::verus_spec_check::bolero::check!()
                         .with_generator(#bolero_generator_expr)
