@@ -1,7 +1,7 @@
 mod common;
 use common::*;
 
-// Pins `requires` lowering to `kani::assume` and the i128 spec-int model.
+// Pins `requires` lowering to `kani::assume` and the 256-bit spec-int model.
 test_kani_one_file! {
     #[test] kani_proves_clean_contract vcheck_code! {
         #[vcheck(mode = "kani")]
@@ -19,6 +19,18 @@ test_kani_one_file! {
                 r <= 0x1FFFE,
         {
             a as u32 + b as u32
+        }
+    } => KaniOutcome::Proves
+}
+
+// The product of two `u64`s exceeds `i128` but fits the 256-bit model of `int`.
+test_kani_one_file! {
+    #[test] kani_proves_contract_beyond_i128 vcheck_code! {
+        #[vcheck(mode = "kani")]
+        fn widening_mul(x: u64, y: u64) -> (r: u128)
+            ensures r == x * y,
+        {
+            x as u128 * y as u128
         }
     } => KaniOutcome::Proves
 }
