@@ -17,8 +17,8 @@ path = "src/lib.rs"
 
 [dependencies]
 # Pulled from crates.io (registry) only
-vstd = "=0.0.0-2026-11-22-0344"
-verus_builtin_macros = "=0.0.0-2026-11-22-0344"
+vstd = "=0.0.0-2026-12-06-0432"
+verus_builtin_macros = "=0.0.0-2026-12-06-0432"
 verus_builtin = "=0.0.0-2026-11-22-0344"
 
 [features]
