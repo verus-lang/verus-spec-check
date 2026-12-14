@@ -1,6 +1,115 @@
-//! Tracked permissions are erased under `cargo test`, so harnesses sample their `ExecMemContents` view and
-//! replay the certified constructor (`PPtr::new` / `empty`), whose `ensures` is the only sound perm-memory tie.
-//! Not inside `verus!`: harness-only, never verified. Guards free in `Drop` so unwinds stay Miri leak-clean.
+//! `VcheckResource`: a samplable materialization of linear permissions for
+//! vcheck harnesses
+//!
+//! A `#[vcheck]` fn that takes `Tracked<PointsTo<V>>` (or `Tracked<&PointsTo>` /
+//! `Tracked<&mut PointsTo>`) cannot have its permission sampled, because a tracked
+//! permission entirely exists to be seen by the borrow checker, then erased
+//! by the Verus HIR -> VIR back-end passes. That is, (`Tracked::get`
+//! / `::borrow` / `::view` don't exist under `cargo test`). What CAN be
+//! sampled is the permission's view, i.e. an [`ExecMemContents`] model. This
+//! module turns a sampled model into real, coupled runtime state by
+//! replaying the resource's certified constructor (`PPtr::new` / `empty`),
+//! whose `ensures` is the only sound tie between a permission and memory.
+//!
+//! ## Design
+//!
+//! At a high level, tracked permissions are shadowed by a `VcheckResourceGuard`
+//! in the style of RAII, see: https://en.cppreference.com/cpp/language/raii.
+//! The `VcheckResourceGuard` is generic over something implementing the `VcheckResource`
+//! trait, which names the value and handle types, provides the materialization,
+//! moves, and teardowns as static operations. Specifically, the materialization
+//! attaches a state and a permission for every piece of memory that's sampled,
+//! corresponding to the state of the tracked permission. This can be done because
+//! `VcheckPermState` shadows the `MemContents` of the permission via
+//! `exec_spec::ExecMemcontents`, which is in-effect the only sampleable part of
+//! the permission.
+//!
+//! The `VcheckResource` is implemented for `vstd::PPtr`, providing a materialization
+//! for this datatype that cases on the state of `ExecMemContents`. Every guard over a
+//! `VcheckResource` (e.g. the one for `vstd::PPtr`) gets a `read_back`, which triggers
+//! `take` (e.g. `vstd::PPtr::take`), minting a permission with `assume_new`.
+//!
+//! ## Lifecycle of a test over a tracked permission spec on `PPtr`
+//!
+//! At a high level, tests proceed over the following steps:
+//! 1. sample `ExecMemContents`
+//! 2. materialize it with `vcheck_materialize` to get your sample and your state
+//! 3. call it under test
+//! 4. apply the transition the contract dictates, e.g. `init`/`uninit`/`consumed`
+//! 5. read it back and move it out if there are final-value ensures to check, then drop it
+//!
+//! Going into more detail:
+//! ```text
+//! #[vcheck]
+//!     | fn_under_test(ptr: PPtr<V>, Tracked(perm): Tracked<&mut PointsTo<V>>)
+//!     |     requires f(old(perm).mem_contents())
+//!     |     ensures  g(final(perm).mem_contents())
+//!     |
+//!     |  exec_spec_unverified!   emits exec_f, exec_g from f, g     [exec_spec]
+//!     |
+//!     +--> cargo verus verify: go through the verus pipeline
+//!     |
+//!     +--> cargo test: go through the below pipeline
+//!     v
+//! pre: ExecMemContents<V>          Uninit OR Init(v) drawn by sampler
+//!     |
+//!     |  exec_f(&pre) -> bool      does pre satisfy the requires?
+//!     |    why: exec_f(&pre) == f(pre.deep_view())
+//!     |    false -> skip the sample, go to next
+//!     |
+//!     |  VcheckResourceGuard::materialize(pre)                  [resource.rs]
+//!     |    Init(v) -> PPtr::new(v)    allocate + write v        [vstd]
+//!     |    Uninit  -> PPtr::empty()   allocate only             [vstd]
+//!     |    why: new/empty ensure perm.mem_contents() == pre.deep_view()
+//!     v
+//! guard: handle + state            handle = PPtr<V>, the memory's address
+//!                                  state  = Init | Uninit
+//!                                  Tracked<PointsTo<V>> is erased at runtime
+//!     |
+//!     |  fn_under_test(guard.handle(), Tracked::assume_new())
+//!     |    guard.handle(): the PPtr<V>                          [resource.rs]
+//!     |    Tracked::assume_new(): empty permission stand-in     [vstd]
+//!     v
+//! call returned                    memory changed
+//!     |
+//!     |  guard.mark_init / mark_uninit / defuse, per ensures    [resource.rs]
+//!     |    not checked: taken on faith from the contract
+//!     |  guard.read_back(): if Init, PPtr::take moves v out     [resource.rs]
+//!     |    why: take ensures post.deep_view() == final(perm).mem_contents()
+//!     v
+//! post: ExecMemContents<V>
+//!     |
+//!     |  exec_g(&post) -> bool     does post satisfy the ensures?
+//!     |    why: exec_g(&post) == g(post.deep_view())
+//!     |    false -> panic, test fails
+//!     |
+//!     |  guard dropped                                          [resource.rs]
+//!     v
+//! memory freed                     Init -> into_inner, Uninit -> free,
+//!                                  Consumed -> nothing
+//!
+//! END     every sample passed -> test passes
+//!         any panic -> test fails (guard's Drop still frees memory)
+//! ```
+//!
+//! ## Toolchain notes (why this file is NOT inside `verus! {}`)
+//!
+//! Everything here is harness-only infrastructure, reached exclusively from
+//! the generated `#[cfg(test)]` harness modules, which the verifier never
+//! sees. Under `cargo verus verify` this crate is compiled (not verified) as
+//! a dependency; under `cargo test` it's plain Rust.
+//!
+//! The `Tracked<..>` arguments of the fns we call are runtime `PhantomData`
+//! ZSTs; they are minted with `Tracked::assume_new()` exactly as vstd's own
+//! external-body constructors do internally.
+//!
+//! ## Panic safety
+//!
+//! A failing property panics mid-harness (that IS the failure signal), and
+//! harnesses run under Miri with leak checking (`tools/run_miri.sh`).
+//! [`VcheckResourceGuard`] therefore frees the materialized memory in `Drop`,
+//! keyed on the shadow-model state, so every unwind path deallocates and
+//! drops the payload exactly once.
 
 use vstd::contrib::exec_spec::ExecMemContents;
 use vstd::prelude::Tracked;

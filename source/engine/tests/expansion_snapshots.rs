@@ -1,4 +1,29 @@
-//! Golden-file snapshots of engine token output. Update with `UPDATE_VCHECK_SNAPSHOTS=1`.
+//! Golden-file expansion snapshots for the vcheck engine.
+//!
+//! These tests pin the exact token output of the two public engine
+//! entry points (`vcheck_provide_preprocess`, `expand_verus_spec_check`)
+//! for a set of representative inputs drawn from
+//! the `examples/` crates. They exist to make refactors of the engine
+//! internals provably behavior-preserving: any change to emitted
+//! tokens shows up as a snapshot diff.
+//!
+//! ## Updating snapshots
+//!
+//! ```bash
+//! UPDATE_VCHECK_SNAPSHOTS=1 cargo test -p verus_spec_check_engine --test expansion_snapshots
+//! ```
+//!
+//! Review the diff of `tests/snapshots/` before accepting.
+//!
+//! ## Determinism notes
+//!
+//! - The engine's `expand` entry point draws module ids from a
+//!   process-global counter, so all cases run inside ONE `#[test]`
+//!   in a fixed order, and `__verus_spec_check_<n>` ids are normalized to
+//!   `__verus_spec_check_ID` in the stored snapshots anyway (belt and
+//!   suspenders).
+//! - Snapshots are stored pretty-printed (brace-indented token text)
+//!   so mismatches produce reviewable diffs.
 
 use proc_macro2::TokenStream;
 

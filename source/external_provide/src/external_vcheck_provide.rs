@@ -1,4 +1,43 @@
-//! Trusted exec twins for spec fns defined outside the current `verus!` block; test-only, never verified.
+//! `external_vcheck_provide!` -- trusted exec stub for testing of spec
+//! functions defined **outside** the current `verus!` block
+//! (in another crate you don't control, e.g. `vstd`, or a public spec fn whose
+//! body isn't recoverable).
+//!
+//! ## What it is for
+//!
+//! `#[vcheck]` generates a harness that evaluates a contract by calling
+//! an `exec_<name>` companion for every spec fn the contract mentions. For
+//! spec fns defined *in the same block* the companion is generated
+//! automatically by the engine. For spec fns defined elsewhere there is no
+//! companion.
+//!
+//! ## Design
+//!
+//! ```ignore
+//! verus! {
+//!     external_vcheck_provide! {
+//!         // Signature uses the SPEC types of the external spec fn; the body
+//!         // is ordinary exec Rust operating on their lowered exec forms
+//!         // (Seq<T> -> &[T], Map<K,V> -> &HashMap<K,V>, Set<T> -> &HashSet<T>,
+//!         //  Multiset<T> -> &ExecMultiset<T>, user types -> &ExecUser, etc.).
+//!         fn is_sorted(s: Seq<i64>) -> bool {
+//!             s.windows(2).all(|w| w[0] <= w[1])
+//!         }
+//!     }
+//!
+//!     #[vcheck]
+//!     fn sort_it(s: &[i64]) -> (r: Vec<i64>)
+//!         ensures is_sorted(r.deep_view()),
+//!     { /* ... */ }
+//! }
+//! ```
+//!
+//! The declaration must sit in the same `verus!` block as the `#[vcheck]` fn so
+//! the whole-block `#[vcheck]` pass can (a) treat `is_sorted` as resolved (it
+//! will not emit the Tier-aware "external spec fn" diagnostic) and (b) thread
+//! the provided name into the harness so `is_sorted(..)` lowers to
+//! `exec_is_sorted(..)`. The trusted body is `#[cfg(test)]`-only (it lives in
+//! the generated harness module), so it never participates in verification.
 
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;

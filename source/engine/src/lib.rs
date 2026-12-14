@@ -1,5 +1,28 @@
-//! Stable facade over the vcheck engine crates, so Verus's contrib pipeline
-//! can drive the folding pass without depending on a proc-macro crate.
+//! `verus-spec-check-engine`: the stable facade over the vcheck engine crates,
+//! exposed as plain library functions so Verus's contrib pipeline
+//! (which can't depend on a proc-macro crate from a non-proc-macro
+//! position) can drive the folding pass.
+//!
+//! The implementation lives in dedicated crates:
+//!
+//! - `verus_spec_check_attr`: `#[vcheck]` / `#[vcheck_provide]` preprocessing.
+//! - `verus_spec_check_expand`: `verus_spec_check_unverified!` / `_verified!` expansion.
+//! - `verus_spec_check_external_provide`: `external_vcheck_provide!` companions.
+//! - `verus_spec_check_assert`: inline `#[vcheck] assert(...)` handling.
+//! - `verus_spec_check_mutator`: `#[vcheck_cov_mutate]` mutation sites.
+//! - `verus_spec_check_instrument`: `#[vcheck_cov_fuzz]` branch instrumentation.
+//! - `verus_spec_check_syntax`: forked Verus helpers (`Vstd`, `vstd_kind`).
+//!
+//! This crate keeps the public surface (and the `path = "../engine"`
+//! location that downstream `[patch.crates-io]` users pin) stable:
+//!
+//! - [`vcheck_provide_preprocess`]: whole-block folding pass invoked
+//!   from Verus's `contrib_preprocess_items`.
+//! - [`expand_verus_spec_check`]: expand a `verus_spec_check_unverified!` /
+//!   `verus_spec_check_verified!` invocation. Called from the proc-macro
+//!   wrapper in `verus-spec-check-macros`.
+//! - [`compile_error_external_vcheck_provide`]: produce the diagnostic
+//!   for `external_vcheck_provide!` outside `verus!{}`.
 
 use proc_macro2::TokenStream;
 

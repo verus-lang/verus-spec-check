@@ -1,6 +1,14 @@
-use super::*;
+//! `#[vcheck_view]` / `VcheckConcretize` registry
+//!
+//! A `#[vcheck_view]`-marked `uninterp spec fn view(x: &T) -> nat/int` declares
+//! that `T` is an opaque type with a developer-supplied `VcheckConcretize` impl.
+//! The engine samples `T` by injecting a sampled `<T as VcheckConcretize>::Sample`
+//! and evaluates `view(x)` via `<T>::vcheck_realize(x)`. The registry is populated
+//! per-expansion by scanning the folded block; proc-macro expansion is single-
+//! threaded per invocation, so a thread-local avoids threading a second set
+//! through the ~40 `classify_*` call sites.
 
-// Thread-local registry avoids threading state through every `classify_*` call site.
+use super::*;
 
 /// Recipe from `#[vcheck_view(..)]`; stored as strings so the thread-local holds no `Span`s.
 #[derive(Clone)]

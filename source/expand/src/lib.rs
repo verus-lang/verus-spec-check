@@ -1,5 +1,14 @@
 //! Implementation of `verus_spec_check_unverified!` and `verus_spec_check_verified!`.
-//! Emits the user items in `verus!`, an engine block of `Exec*` counterparts, strategy impls, and a per-fn proptest harness module.
+//!
+//! Given spec fns, user types, and exec fns with `requires`/`ensures`, emits:
+//!
+//! 1. A `verus! { ... }` block with the user's items unchanged, so Verus still verifies them.
+//! 2. An `exec_spec_unverified!`/`_verified!` engine block compiling each reachable spec fn and
+//!    user type into its `Exec*` counterpart, plus synthetic spec fns lifted from inline
+//!    `forall`/`exists`. User types with exec-only fields (exec records) skip it and model themselves.
+//! 3. `VcheckStrategy` (and, for bolero, `VcheckGen`) impls sampling each user type.
+//! 4. A `#[cfg(test)] mod __verus_spec_check_<id>` with one harness per contract-bearing exec fn:
+//!    sample params, `prop_assume!` the requires, call the fn, `prop_assert!` the ensures.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};

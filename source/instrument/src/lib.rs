@@ -1,5 +1,58 @@
-//! Branch-arm enumeration and marker injection for `#[vcheck_cov_fuzz]`.
-//! Skips `loop`, `?`, `let else`, and guard-false fall-throughs: always-hit or too risky to rewrite.
+//! Branch-site enumeration + source-level instrumentation for
+//! `#[vcheck_cov_fuzz]`.
+//!
+//! Given a `verus_syn::Block` (the body of a contract-bearing exec fn),
+//! [`instrument_branches`] returns one [`BranchSite`] per branch *arm* we
+//! can plausibly observe, plus a full clone of the body with a marker call
+//! (`<marker>(<site index>);`) injected at the entry of each arm. The
+//! cov_fuzz emitter pairs the instrumented clone with a per-fn hit-bit
+//! array; the coverage-guided runner then drives generated inputs through
+//! the clone and the report reads back which arms were reached.
+//!
+//! ## What counts as a branch arm
+//!
+//! Every site kind implemented today is listed here, with what it
+//! observes and what it deliberately doesn't. New kinds should be added
+//! with the same level of documentation.
+//!
+//! ### if / if-let
+//! Two arms per `if`: the then-branch and the else-branch. An `if`
+//! without an `else` gets a synthesized `else { <mark>; }` so the
+//! condition-false path is observable. `else if` chains need no special
+//! handling: the nested `if` is instrumented by recursion, so each
+//! `else if` arm is exactly the nested if's then-arm.
+//!
+//! ### match
+//! One arm per match arm, marked at arm-body entry. A guarded arm
+//! (`pat if g =>`) is marked when *taken*; the guard-false fall-through
+//! is not a separate site (the subsequently-taken arm's mark covers it).
+//!
+//! ### `&&` / `||` short-circuit
+//! One arm per binary lazy operator: the right operand's evaluation
+//! (`a && { <mark>; b }`). Reached iff the left operand did not
+//! short-circuit. This is also the mechanism that gives the
+//! coverage-guided search per-conjunct progress signal through
+//! compound conditions.
+//!
+//! ### while / for
+//! One arm per loop: body entry (i.e. "the loop iterated at least
+//! once"). The zero-iteration path is NOT a separate site: observing
+//! it would require restructuring the loop, and the exit path is
+//! usually implied by the surrounding straight-line code.
+//!
+//! ## What we deliberately don't instrument
+//!
+//! - **`loop { ... }`**: the body is unconditionally entered, so a mark
+//!   would be an always-hit site that only inflates the denominator.
+//! - **`?` operator**: marking the error path requires expanding the
+//!   `?` into a match, which changes inference around `From::from`;
+//!   high build-failure risk for low signal.
+//! - **`let ... else`**: same restructuring concern as `?`.
+//! - **Guard-false fall-throughs** in `match`: see above.
+//!
+//! Sites are capped per-fn (see the emitter's cap) to bound compile
+//! time; the walker stops allocating new sites once the cap is hit and
+//! reports that it did.
 
 use quote::quote;
 use verus_syn::spanned::Spanned;
