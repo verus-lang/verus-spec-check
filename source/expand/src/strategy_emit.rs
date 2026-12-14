@@ -5,11 +5,27 @@ use super::*;
 /// Build a `BoxedStrategy` expression for a single field type. The strategy
 /// produces the harness type (user's own type for user-defined elements).
 pub fn strategy_for_type(ty: &Type, user_types: &HashSet<String>) -> Result<TokenStream2, Error> {
-    let elem = classify_param_elem(ty, user_types)?;
-    let elem_ty = elem.harness_type();
+    let field_ty = field_harness_type(ty, user_types)?;
     Ok(quote! {
-        <#elem_ty as ::verus_spec_check::VcheckStrategy>::vcheck_strategy()
+        <#field_ty as ::verus_spec_check::VcheckStrategy>::vcheck_strategy()
     })
+}
+
+/// `ToExecModel` for an exec record, which models itself.
+fn exec_record_to_exec_impl(name: &Ident) -> TokenStream2 {
+    let conv = to_exec_fn_name(name);
+    quote! {
+        impl ::verus_spec_check::ToExecModel for #name {
+            type Exec = #name;
+            fn to_exec_model(&self) -> #name {
+                ::std::clone::Clone::clone(self)
+            }
+        }
+        #[allow(non_snake_case)]
+        fn #conv(self_value: &#name) -> #name {
+            <#name as ::verus_spec_check::ToExecModel>::to_exec_model(self_value)
+        }
+    }
 }
 
 /// Emit everything the harness needs for a user-defined struct:
@@ -84,6 +100,16 @@ pub fn emit_struct_support(
             }
         },
     };
+
+    if is_exec_record(&name.to_string()) {
+        let to_exec = exec_record_to_exec_impl(name);
+        return Ok(quote! {
+            #clone_impl
+            #debug_impl
+            #strategy_impl
+            #to_exec
+        });
+    }
 
     // Converter body.
     let conv_body = match &item_struct.fields {
@@ -209,9 +235,7 @@ pub fn emit_enum_support(
         }
     }
 
-    Ok(quote! {
-        #clone_impl
-        #debug_impl
+    let strategy_impl = quote! {
         impl ::verus_spec_check::VcheckStrategy for #name {
             type Strategy = ::verus_spec_check::proptest::strategy::BoxedStrategy<#name>;
             fn vcheck_strategy() -> Self::Strategy {
@@ -222,6 +246,22 @@ pub fn emit_enum_support(
                 .boxed()
             }
         }
+    };
+
+    if is_exec_record(&name.to_string()) {
+        let to_exec = exec_record_to_exec_impl(name);
+        return Ok(quote! {
+            #clone_impl
+            #debug_impl
+            #strategy_impl
+            #to_exec
+        });
+    }
+
+    Ok(quote! {
+        #clone_impl
+        #debug_impl
+        #strategy_impl
         impl ::verus_spec_check::ToExecModel for #name {
             type Exec = #exec_name;
             fn to_exec_model(&self) -> #exec_name {

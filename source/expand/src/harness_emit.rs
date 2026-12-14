@@ -1094,14 +1094,18 @@ the return value to be a sample-able runtime value.",
         }
 
         if contains_quantifier(&clause_expr) {
-            let (synth, replacement) = lift_quantified_clause(
+            let (synth, replacement) = match lift_quantified_clause(
                 &clause_expr,
                 fn_name,
                 counter,
                 &param_specs,
                 return_ident.as_ref(),
                 &return_shape,
-            );
+            ) {
+                Ok(lifted) => lifted,
+                // Surfaces as a compile error at the clause
+                Err(err) => return err.to_compile_error(),
+            };
             synthetic_spec_fns.push(synth);
             let mut replacement_expr: Expr =
                 verus_syn::parse2(replacement).expect("synthetic clause must parse");

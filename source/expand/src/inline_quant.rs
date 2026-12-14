@@ -480,7 +480,8 @@ pub fn lift_quantified_clause(
     param_specs: &[(Ident, TokenStream2)], // (name, spec_type) for each fn param
     return_ident: Option<&Ident>,
     return_shape: &ReturnShape,
-) -> (TokenStream2, TokenStream2) {
+) -> Result<(TokenStream2, TokenStream2), Error> {
+    let clause_src = clause;
     let id = *counter;
     *counter += 1;
     let synth_name = format_ident!("__vcheck_clause_{}_{}", exec_fn_name, id);
@@ -522,12 +523,63 @@ pub fn lift_quantified_clause(
         }
     }
 
-    let free = collect_free_idents(&clause, /*exclude_built_ins=*/ true);
+    // Exec record roots: ident -> (record type, call-site expression)
+    let mut record_roots: HashMap<String, (String, TokenStream2)> = HashMap::new();
+    for (id, spec_ty) in param_specs {
+        let ty_name = spec_ty.to_string();
+        if is_exec_record(&ty_name) {
+            record_roots.insert(id.to_string(), (ty_name, quote! { #id }));
+        }
+    }
+    for (alias, orig, spec_ty) in &old_aliases {
+        let ty_name = spec_ty.to_string();
+        if is_exec_record(&ty_name) {
+            record_roots.insert(alias.clone(), (ty_name, quote! { old(#orig) }));
+        }
+    }
+    if let (Some(ri), ReturnShape::OwnedUserType(t) | ReturnShape::RefUserType(t)) =
+        (return_ident, return_shape)
+    {
+        if is_exec_record(&t.to_string()) {
+            record_roots.insert(ret_alias.to_string(), (t.to_string(), quote! { #ri }));
+        }
+    }
 
-    // Build (param_name, spec_type) pairs for the synthetic spec fn,
-    // dropping any free idents that aren't params or the return.
+    // Record field projections become their own view-typed params
     let mut sig_params: Vec<(Ident, TokenStream2)> = Vec::new();
     let mut call_args: Vec<TokenStream2> = Vec::new();
+    if !record_roots.is_empty() {
+        let mut aliaser = RecordFieldAliaser {
+            roots: &record_roots,
+            aliases: Vec::new(),
+        };
+        aliaser.visit_expr_mut(&mut clause);
+        for (alias, spec_ty, call_arg) in aliaser.aliases {
+            sig_params.push((alias, spec_ty));
+            call_args.push(call_arg);
+        }
+    }
+
+    let free = collect_free_idents(&clause, /*exclude_built_ins=*/ true);
+    if let Some(bare) = free.iter().find(|n| record_roots.contains_key(*n)) {
+        let shown = bare
+            .strip_prefix("__vcheck_old_")
+            .map(|p| format!("old({p})"))
+            .unwrap_or_else(|| {
+                if *bare == ret_alias.to_string() {
+                    return_ident.map(|r| r.to_string()).unwrap_or_default()
+                } else {
+                    bare.clone()
+                }
+            });
+        return Err(Error::new_spanned(
+            clause_src,
+            format!(
+                "verus_spec_check: inside forall/exists, `{shown}` has exec-only fields and can \
+                 only be used through field projections such as `{shown}.field@`"
+            ),
+        ));
+    }
 
     for free_name in &free {
         // Match against an `old(<param>)` alias: synthetic param carries the
@@ -578,7 +630,78 @@ pub fn lift_quantified_clause(
     };
 
     let replacement = quote! { #synth_name(#(#call_args),*) };
-    (synth_fn, replacement)
+    Ok((synth_fn, replacement))
+}
+
+/// Replaces exec record field chains with fresh alias idents.
+struct RecordFieldAliaser<'a> {
+    roots: &'a HashMap<String, (String, TokenStream2)>,
+    /// (alias, spec type, call-site argument), one per distinct chain.
+    aliases: Vec<(Ident, TokenStream2, TokenStream2)>,
+}
+
+impl<'a> RecordFieldAliaser<'a> {
+    /// Record type and call-site form of a place rooted at a record.
+    fn record_place(&self, e: &Expr) -> Option<(String, TokenStream2)> {
+        match e {
+            Expr::Paren(p) => self.record_place(&p.expr),
+            Expr::Field(_) => {
+                let (field_ty, cs) = self.field_chain(e)?;
+                let user = exec_field_user_type(&field_ty)?.to_string();
+                is_exec_record(&user).then_some((user, cs))
+            }
+            _ => self.roots.get(&ident_of_expr(e)?).cloned(),
+        }
+    }
+
+    /// Declared type and call-site form of `<record place>.<field>`.
+    fn field_chain(&self, e: &Expr) -> Option<(Type, TokenStream2)> {
+        let Expr::Field(f) = e else { return None };
+        let (record, base_cs) = self.record_place(&f.base)?;
+        let field_ty = exec_record_field_type(&record, &f.member)?;
+        let member = &f.member;
+        Some((field_ty, quote! { #base_cs.#member }))
+    }
+
+    fn alias_for(&mut self, field_ty: &Type, cs: TokenStream2) -> Option<Ident> {
+        let spec_ty = exec_field_spec_type(field_ty)?;
+        let call_arg = quote! { #cs.deep_view() };
+        let key = call_arg.to_string();
+        if let Some((a, _, _)) = self.aliases.iter().find(|(_, _, arg)| arg.to_string() == key) {
+            return Some(a.clone());
+        }
+        let alias = format_ident!("__vcheck_fv_{}", self.aliases.len());
+        self.aliases.push((alias.clone(), spec_ty, call_arg));
+        Some(alias)
+    }
+}
+
+impl<'a> VisitMut for RecordFieldAliaser<'a> {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        let place = match e {
+            Expr::View(v) => Some((*v.expr).clone()),
+            Expr::MethodCall(mc)
+                if (mc.method == "view" || mc.method == "deep_view") && mc.args.is_empty() =>
+            {
+                Some((*mc.receiver).clone())
+            }
+            Expr::Field(_) => Some(e.clone()),
+            _ => None,
+        };
+        if let Some(place) = place {
+            if let Some((field_ty, cs)) = self.field_chain(&place) {
+                let nested_record = exec_field_user_type(&field_ty)
+                    .is_some_and(|u| is_exec_record(&u.to_string()));
+                if !nested_record {
+                    if let Some(alias) = self.alias_for(&field_ty, cs) {
+                        *e = verus_syn::parse_quote! { #alias };
+                        return;
+                    }
+                }
+            }
+        }
+        verus_syn::visit_mut::visit_expr_mut(self, e);
+    }
 }
 
 pub fn return_shape_to_spec_type(shape: &ReturnShape) -> TokenStream2 {

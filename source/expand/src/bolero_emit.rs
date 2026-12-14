@@ -18,11 +18,10 @@ pub fn bolero_field_generate_expr(
     ty: &Type,
     user_types: &HashSet<String>,
 ) -> Result<TokenStream2, Error> {
-    let elem = classify_param_elem(ty, user_types)?;
-    let elem_ty = elem.harness_type();
+    let field_ty = field_harness_type(ty, user_types)?;
     Ok(quote! {
         ::verus_spec_check::bolero_generator::ValueGenerator::generate(
-            &<#elem_ty as ::verus_spec_check::VcheckGen>::vcheck_gen(),
+            &<#field_ty as ::verus_spec_check::VcheckGen>::vcheck_gen(),
             driver,
         )?
     })
@@ -154,9 +153,13 @@ pub fn elem_to_exec_expr(
     expr: TokenStream2,
     user_types: &HashSet<String>,
 ) -> TokenStream2 {
-    match classify_param_elem(ty, user_types) {
-        Ok(ParamElem::Primitive(_)) => expr,
-        Ok(ParamElem::UserType(name)) => {
+    match classify_field(ty, user_types) {
+        Ok(FieldKind::Elem(ParamElem::Primitive(_))) => expr,
+        // Mirrored verbatim by exec_spec
+        Ok(FieldKind::MirrorContainer) | Ok(FieldKind::ExecContainer) => {
+            quote! { ::std::clone::Clone::clone(&#expr) }
+        }
+        Ok(FieldKind::Elem(ParamElem::UserType(name))) => {
             // Fully-qualified trait call: resolves across files and triggers
             // the ToExecModel `on_unimplemented` diagnostic if unprovided.
             quote! {

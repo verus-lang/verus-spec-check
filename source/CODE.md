@@ -165,6 +165,8 @@ diagnostics), `index.rs` (`SiblingIndex`), `closure.rs`
 
 Module map: `concretize.rs` (`#[vcheck_view]`/`VcheckConcretize` registry),
 `classify.rs` (item parsing, `Classified`, cov-mutate detection),
+`exec_record.rs` (exec records: user types with exec-only fields such as
+`Vec`/`String`/maps, which bypass exec_spec and model themselves),
 `param_shape.rs` (param/return type analysis, `ParamShape`,
 `ReturnShape`), `contract_rewriter.rs` (`ContractRewriter` exec
 lowering), `expr_utils.rs` (expression predicates/helpers),

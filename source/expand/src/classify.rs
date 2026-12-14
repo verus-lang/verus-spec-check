@@ -614,6 +614,22 @@ pub fn classify(items: Vec<Item>) -> Classified {
         }
     }
 
+    // Exec records are known before any item is routed
+    let declared_types: Vec<UserType> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Struct(s) => Some(UserType::Struct(s.clone())),
+            Item::Enum(e) => Some(UserType::Enum(e.clone())),
+            _ => None,
+        })
+        .collect();
+    let declared_type_names: HashSet<String> = declared_types
+        .iter()
+        .map(|ut| ut.name().to_string())
+        .collect();
+    let exec_records = compute_exec_records(&declared_types, &declared_type_names);
+    register_exec_records(&declared_types, &exec_records, &declared_type_names);
+
     // First pass: collect when_used_as_spec mappings before classifying so
     // contract rewrites for any item see the full redirect map.
     for item in &items {
@@ -649,6 +665,10 @@ pub fn classify(items: Vec<Item>) -> Classified {
                     if item_fn.attrs.iter().any(|a| attr_is_ident(a, "vcheck_view")) {
                         // Nothing to emit; the original stays in the user's
                         // (non-test) source for the verifier.
+                    } else if tokens_mention_any(quote! { #item_fn }, &exec_records).is_some() {
+                        // No exec_spec companion; contract calls get a diagnostic
+                        register_record_spec_fn(item_fn.sig.ident.to_string());
+                        passthrough_items.push(item.clone());
                     } else {
                         spec_fn_names.insert(item_fn.sig.ident.to_string());
                         engine_items.push(item.clone());
@@ -773,12 +793,21 @@ pub fn classify(items: Vec<Item>) -> Classified {
             Item::Struct(item_struct) => {
                 user_type_names.insert(item_struct.ident.to_string());
                 user_types.push(UserType::Struct(item_struct.clone()));
-                engine_items.push(item);
+                // Exec records are their own model, so exec_spec never sees them
+                if exec_records.contains(&item_struct.ident.to_string()) {
+                    passthrough_items.push(item);
+                } else {
+                    engine_items.push(item);
+                }
             }
             Item::Enum(item_enum) => {
                 user_type_names.insert(item_enum.ident.to_string());
                 user_types.push(UserType::Enum(item_enum.clone()));
-                engine_items.push(item);
+                if exec_records.contains(&item_enum.ident.to_string()) {
+                    passthrough_items.push(item);
+                } else {
+                    engine_items.push(item);
+                }
             }
             Item::Impl(item_impl) => {
                 // Three cases:
@@ -920,6 +949,24 @@ pub fn classify(items: Vec<Item>) -> Classified {
                     new_impl.items = items;
                     new_impl
                 };
+
+                // Spec methods over exec records stay with Verus only
+                if !spec_methods.is_empty() {
+                    let self_ty = &item_impl.self_ty;
+                    let self_is_record =
+                        tokens_mention_any(quote! { #self_ty }, &exec_records).is_some();
+                    let (record_specs, kept): (Vec<_>, Vec<_>) =
+                        spec_methods.drain(..).partition(|ii| {
+                            self_is_record || tokens_mention_any(quote! { #ii }, &exec_records).is_some()
+                        });
+                    spec_methods = kept;
+                    for ii in &record_specs {
+                        if let verus_syn::ImplItem::Fn(f) = ii {
+                            register_record_spec_fn(f.sig.ident.to_string());
+                        }
+                    }
+                    other_items.extend(record_specs);
+                }
 
                 if !spec_methods.is_empty() && exec_methods.is_empty() && other_items.is_empty() {
                     // Pure spec impl -> engine.

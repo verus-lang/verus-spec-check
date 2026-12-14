@@ -91,7 +91,51 @@ impl<'a> ContractRewriter<'a> {
             Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => u.expr.as_ref(),
             other => other,
         };
-        ident_of_expr(inner).and_then(|n| self.map_set_shaped_idents.get(&n).copied())
+        if let Some(kind) =
+            ident_of_expr(inner).and_then(|n| self.map_set_shaped_idents.get(&n).copied())
+        {
+            return Some(kind);
+        }
+        self.exec_field_type(inner)
+            .and_then(|t| exec_field_mapset_kind(&t))
+    }
+
+    /// User type held by a place expression (param, snapshot, return, or record field).
+    pub fn place_user_type(&self, e: &Expr) -> Option<Ident> {
+        match e {
+            Expr::Paren(p) => self.place_user_type(&p.expr),
+            Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => self.place_user_type(&u.expr),
+            Expr::Field(_) => self.exec_field_type(e).and_then(|t| exec_field_user_type(&t)),
+            _ => {
+                let name = ident_of_expr(e)?;
+                let base = name.strip_prefix("__vcheck_pre_").unwrap_or(&name);
+                if let Some(t) = self.user_typed_idents.get(base) {
+                    return Some(t.clone());
+                }
+                if self.return_ident.as_ref().is_some_and(|r| *r == name) {
+                    if let ReturnShape::OwnedUserType(t) | ReturnShape::RefUserType(t) =
+                        &self.return_shape
+                    {
+                        return Some(t.clone());
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Declared type of `<place>.<field>` when `<place>` is an exec record.
+    pub fn exec_field_type(&self, e: &Expr) -> Option<Type> {
+        let field = match e {
+            Expr::Paren(p) => return self.exec_field_type(&p.expr),
+            Expr::Field(f) => f,
+            _ => return None,
+        };
+        let base_ty = self.place_user_type(&field.base)?.to_string();
+        if !is_exec_record(&base_ty) {
+            return None;
+        }
+        exec_record_field_type(&base_ty, &field.member)
     }
 
     /// If `e` is a bare ident that we've registered as SpecInt-typed
@@ -719,6 +763,14 @@ impl<'a> VisitMut for ContractRewriter<'a> {
                     ::verus_spec_check::__vcheck_str_chars(#lit).as_slice()
                 };
                 return;
+            }
+
+            // Exec record field: lower by the field's declared type
+            if let Some(field_ty) = self.exec_field_type(&receiver_clone) {
+                if let Some(form) = exec_field_view_form(&field_ty, &receiver_clone) {
+                    *expr = form;
+                    return;
+                }
             }
 
             // Otherwise: just unwrap to the receiver (best-effort).
@@ -1887,8 +1939,48 @@ impl<'a> VisitMut for ContractRewriter<'a> {
         // both in-block spec methods and EXTERNAL ones (defined + provided in
         // another file), since `exec_f` is generated on the `Exec*` type at
         // its `#[vcheck_provide]` site and reached by path.
+        // Free spec fn over an exec record: no companion exists
+        if let Expr::Call(call) = expr {
+            if let Expr::Path(ExprPath { path, qself: None, .. }) = call.func.as_ref() {
+                if path.segments.len() == 1 {
+                    let name = path.segments[0].ident.to_string();
+                    if is_record_spec_fn(&name) && !self.spec_fn_names.contains(&name) {
+                        *expr = record_spec_fn_call_error(&name);
+                        return;
+                    }
+                }
+            }
+        }
         if let Expr::MethodCall(mc) = expr {
             let name = mc.method.to_string();
+            // Spec method over an exec record: no companion exists
+            if is_record_spec_fn(&name) && !is_known_runtime_method(&name) {
+                let on_record = self
+                    .place_user_type(&mc.receiver)
+                    .is_some_and(|t| is_exec_record(&t.to_string()));
+                if on_record || !self.spec_fn_names.contains(&name) {
+                    *expr = record_spec_fn_call_error(&name);
+                    return;
+                }
+            }
+            // Mirrorable user value stored in an exec record field
+            if !is_known_runtime_method(&name) && matches!(mc.receiver.as_ref(), Expr::Field(_)) {
+                if let Some(user_ty) = self.place_user_type(&mc.receiver) {
+                    if !is_exec_record(&user_ty.to_string()) && self.spec_fn_names.contains(&name) {
+                        let exec_name = self
+                            .when_used_as_spec_redirect
+                            .get(&name)
+                            .cloned()
+                            .unwrap_or_else(|| name.clone());
+                        mc.method = format_ident!("exec_{}", exec_name);
+                        let recv = (*mc.receiver).clone();
+                        *mc.receiver = verus_syn::parse_quote! {
+                            <#user_ty as ::verus_spec_check::ToExecModel>::to_exec_model(&#recv)
+                        };
+                        return;
+                    }
+                }
+            }
             let recv_user_ty =
                 ident_of_expr(&mc.receiver).and_then(|n| self.user_typed_idents.get(&n).cloned());
 
