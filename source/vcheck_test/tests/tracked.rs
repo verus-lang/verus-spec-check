@@ -1,8 +1,6 @@
 mod common;
 use common::*;
 
-// Certified read through a shared permission.
-// Checks the returned value against the sampled model.
 fn read_through_snippet() -> String {
     vcheck_code_raw! {
         #![allow(unused_imports)]
@@ -40,8 +38,7 @@ test_verify_one_file! {
     #[test] verify_shared_perm_read read_through_snippet() => VerifyOutcome::Verifies
 }
 
-// exercises `perm.value()` in `requires` (model-filtered
-// sampling) and in an `ensures` expression.
+// `perm.value()` in `requires` filters the sampled model.
 test_vcheck_one_file! {
     #[test] shared_perm_read_with_value_precondition vcheck_code_raw! {
         #![allow(unused_imports)]
@@ -71,11 +68,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::Pass { harnesses: 1 }
 }
 
-// `&mut` permission on the RAW tier (`*mut u32` + `raw_ptr::PointsTo`).
-// `final(perm).is_init()` is an observation directive;
-// `final(perm).value() == v` is asserted via the certified read-back.
-// Also proves the raw-tier materializer's `::vstd::` paths resolve
-// outside vstd itself.
+// Also proves raw-tier `::vstd::` paths resolve outside vstd itself.
 test_vcheck_one_file! {
     #[test] raw_tier_mut_perm_write vcheck_code_raw! {
         #![allow(unused_imports)]

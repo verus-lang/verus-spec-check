@@ -1,10 +1,7 @@
 mod common;
 use common::*;
 
-// A clean contract with a precondition: pins the `requires` ->
-// `kani::assume` lowering (the proof must cover the FULL constrained
-// domain, not skip-reject like the test engines) and the i128
-// spec-int model on add/mul — the exact shape that used to time out.
+// Pins `requires` lowering to `kani::assume` and the i128 spec-int model.
 test_kani_one_file! {
     #[test] kani_proves_clean_contract vcheck_code! {
         #[vcheck(mode = "kani")]
@@ -26,10 +23,7 @@ test_kani_one_file! {
     } => KaniOutcome::Proves
 }
 
-// A broken contract must be REFUTED — otherwise the proving case can't
-// distinguish "verified" from "analyzed nothing". The bug only
-// manifests off the precondition's edge (x == 0 passes), so a refuting
-// counterexample also demonstrates the assume didn't over-constrain.
+// Refutation shows the proving case is not vacuous and the assume does not over-constrain.
 test_kani_one_file! {
     #[test] kani_refutes_broken_contract vcheck_code! {
         #[vcheck(mode = "kani")]
@@ -42,15 +36,7 @@ test_kani_one_file! {
     } => KaniOutcome::Refutes
 }
 
-// ---------------------------------------------------------------------------
-// One-command path: plain `cargo test` drives the proof via the emitted
-// `__vcheck_kani_report` orchestration test (VERUS_SPEC_CHECK_KANI=1 in the
-// runner; ordinary cases keep the tier disabled).
-// ---------------------------------------------------------------------------
-
-// Clean contract: `cargo test` runs the random smoke harness AND the
-// report test, which spawns `cargo kani --tests` and verifies the
-// harness. One command, proof included.
+// Plain `cargo test` drives `cargo kani --tests` via the emitted report test.
 test_kani_report_one_file! {
     #[test] cargo_test_proves_via_report vcheck_code! {
         #[vcheck(mode = "kani")]
@@ -63,10 +49,7 @@ test_kani_report_one_file! {
     } => HarnessOutcome::PassWithKaniReport { harnesses: 1 }
 }
 
-// Broken contract: the report must REFUTE it (the random smoke will
-// usually also catch this concretely, but the needle pins the kani
-// verdict specifically — proving the failure came from the proof
-// tier, not just the smoke).
+// The needle pins the kani verdict, not the random smoke.
 test_kani_report_one_file! {
     #[test] cargo_test_refutes_via_report vcheck_code! {
         #[vcheck(mode = "kani")]
@@ -74,19 +57,13 @@ test_kani_report_one_file! {
             requires x < 1000,
             ensures r == x + 1,
         {
-            // BUG: correct except at a single hard-to-sample point.
-            // The random smoke at default iterations is unlikely to
-            // hit exactly 999, so a refutation REQUIRES the proof
-            // tier — this case would pass a smoke-only run.
+            // BUG: only at 999, which random smoke is unlikely to hit.
             if x == 999 { 0 } else { x + 1 }
         }
     } => HarnessOutcome::FailsHarnessWith { needle: "REFUTED" }
 }
 
-// The explicit opt-out knob (the default for every other case in this
-// suite, via the runner env): the report prints a disabled note and
-// passes — mode="kani" crates stay testable on kani-less machines by
-// explicit choice, never by silent skip.
+// The explicit opt-out knob passes with a disabled note, never a silent skip.
 test_bolero_one_file! {
     #[test] kani_tier_disabled_by_knob_passes vcheck_code! {
         #[vcheck(mode = "kani")]

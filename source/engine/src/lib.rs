@@ -26,28 +26,19 @@
 
 use proc_macro2::TokenStream;
 
-// Re-exported for consumers that use `verus_spec_check_engine::*`
 pub use verus_spec_check_expand::pretty_tokens;
 pub use verus_spec_check_syntax::vstd_kind;
 
-/// The top-level whole-block folding pass for verus-spec-check attributes;
-/// passes created blocks into `verus_spec_check_unverified!`
+/// Whole-block folding pass invoked from Verus's `contrib_preprocess_items`.
 pub fn vcheck_provide_preprocess(items: &mut Vec<verus_syn::Item>) {
     verus_spec_check_attr::vcheck_provide_preprocess(items);
 }
 
-/// Expand a `verus_spec_check_unverified!` / `verus_spec_check_verified!`
-/// invocation. The `verified` flag picks the engine flavor.
-///
-/// Both input and output are `proc_macro2::TokenStream`. The proc-macro
-/// wrapper in `verus-spec-check-macros` converts to/from
-/// `proc_macro::TokenStream` at the entry point.
 pub fn expand_verus_spec_check(input: TokenStream, verified: bool) -> TokenStream {
     verus_spec_check_expand::expand(input, verified)
 }
 
-/// Produce the `compile_error!` diagnostic for `external_vcheck_provide!`
-/// when expanded outside a `verus!{}` block
+/// Diagnostic for `external_vcheck_provide!` used outside `verus!{}`.
 pub fn compile_error_external_vcheck_provide() -> TokenStream {
     let msg = "external_vcheck_provide! must be used inside a `verus! { ... }` block, \
                alongside the `#[vcheck]` function whose contract references the provided \

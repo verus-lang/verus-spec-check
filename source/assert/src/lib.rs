@@ -1,83 +1,35 @@
-//! Dedicated discovery + body-rewriting support for `#[vcheck]` on inline asserts.
-//!
-//! ## What this module is for
-//!
-//! Users write `#[vcheck]` on `assert(...)` or `assert forall |...| ... by { }`
-//! statements inside the body of an `exec` fn. This module provides the
-//! pieces the main `verus_spec_check!{...}` expansion needs to:
-//!
-//!  1. Find every `#[vcheck]`-marked assert in a function body.
-//!  2. Strip the `#[vcheck]` attribute from the assert (so the verifier
-//!     doesn't see an unknown attribute when the original fn is later
-//!     re-emitted).
-//!  3. For path-form `#[vcheck] assert(P)`: produce a *checked clone* of
-//!     the body where that single assert is rewritten into an explicit
-//!     `if !{P} { panic!(...) }`. Other asserts in the body are left as
-//!     `assert(...)` and erase to no-ops at `cargo test` time, since
-//!     Verus wraps them in `#[verifier::proof_block]` which the runtime
-//!     erases.
-//!  4. For forall-form: extract the typed binders + predicate +
-//!     optional `implies` antecedent so the harness can sample them
-//!     directly.
-//!
-//! ## What it deliberately doesn't do
-//! 
-//! This module doesn't do the spec->exec lowering, this doesn't 
-//! do any tracking of outer scope, and it doesn't generate any 
-//! harnesses directly.
+//! Discovery, attribute stripping, and checked-clone rewriting for `#[vcheck]` inline asserts.
 
 use verus_syn::spanned::Spanned;
 use verus_syn::{Assert, AssertForall, Attribute, Block, Error, Expr, Ident, Pat, Stmt, Type};
 
-/// One inline assert annotated with `#[vcheck]`.
 #[derive(Clone, Debug)]
 pub struct InlineAssertTarget {
-    /// String form of the enclosing fn's ident — used for harness
-    /// naming. Free fns: just the fn's ident. Methods: `<TypeName>_<method>`
-    /// to keep names unique across an impl block.
+    /// Methods use `<TypeName>_<method>` so names stay unique across an impl.
     pub enclosing_fn_label: String,
-    /// Source line of the assert. Embedded in harness fn name so test
-    /// output points at the right place.
     pub line: u32,
-    /// Per-fn 0-based ordinal — distinguishes multiple inline asserts
-    /// in the same fn that happen to share a line.
+    /// Ordinal among path-form asserts sharing a line; always 0 for forall.
     pub assert_idx: u32,
     pub kind: InlineAssertKind,
 }
 
-/// Path-form vs forall-form.
 #[derive(Clone, Debug)]
 pub enum InlineAssertKind {
-    /// `#[vcheck] assert(P)`. The harness drives the enclosing fn with
-    /// random params; the cloned body panics at this assert site if
-    /// `P` is false.
-    ///
-    /// `predicate` is captured for diagnostics / future use but
-    /// production rewriting uses `(line, marker_idx)` to locate the
-    /// assert in the cloned body, not the predicate text. Kept for
-    /// debug visibility.
+    /// Rewriting locates the assert by `(line, marker_idx)`; `predicate` is debug-only.
     Path {
         #[allow(dead_code)]
         predicate: Expr,
     },
-    /// `#[vcheck] assert forall |x: T1, y: T2| P(x, y) by { }` and the
-    /// `... implies Q(x, y)` form.
     Forall {
         binders: Vec<(Ident, Type)>,
-        /// For the basic form: the single predicate.
-        /// For implies form: the consequent.
+        /// The consequent in the implies form.
         predicate: Expr,
-        /// `Some(antecedent)` for `forall |...| P implies Q`,
-        /// `None` for the unconditional form.
+        /// The antecedent, if any.
         implies: Option<Expr>,
     },
 }
 
-/// Returns true if `attr` is the bare `#[vcheck]` marker (no arguments).
-/// Inline-assert markers don't take options today; if a user writes
-/// `#[vcheck(...)]` on an assert we ignore the args silently and treat it
-/// as the bare form. Caller-supplied diagnostics surface argument
-/// errors at the item level via the existing `vcheck_attr` machinery.
+/// Arguments are ignored; `#[vcheck(...)]` counts as the bare marker.
 fn attr_is_vcheck(attr: &Attribute) -> bool {
     let path = attr.path();
     if path.leading_colon.is_some() {
@@ -87,22 +39,7 @@ fn attr_is_vcheck(attr: &Attribute) -> bool {
     matches!(segs.as_slice(), [s] if s == "vcheck")
 }
 
-/// Walk a function body, find every `#[vcheck]`-marked assert, and:
-///
-///  - Append an `InlineAssertTarget` to `out_targets` for each.
-///  - Strip the `#[vcheck]` attribute from the assert so re-emission is
-///    clean.
-///  - Validate the assert's shape: returns `Err` for unsupported
-///    binders or other static-time issues. The first error stops the
-///    walk so we don't bury the user in cascaded diagnostics.
-///
-/// The walk visits stmts in order, descending into nested blocks
-/// (loops, ifs, match arms, unsafe, etc.) using a deterministic
-/// depth-first order. The `assert_idx` is a per-line ordinal among
-/// `Expr::Assert` (path-form) sites, which is what the harness's
-/// `rewrite_path_assert_at_line` consumes. Forall-form asserts get
-/// `assert_idx = 0` since they have a standalone harness keyed by
-/// (fn-label, line) and don't need an ordinal.
+/// Strips the markers it finds; stops at the first error to avoid cascaded diagnostics.
 pub fn discover_in_block(
     block: &mut Block,
     enclosing_fn_label: &str,
@@ -115,9 +52,6 @@ pub fn discover_in_block(
 }
 
 struct DiscoveryState {
-    /// Per-source-line counter for path-form asserts only. Used to
-    /// hand the rewriter a deterministic "Nth path-form `Expr::Assert`
-    /// on line L" ordinal. Forall-form asserts don't increment this.
     path_idx_per_line: std::collections::HashMap<u32, u32>,
 }
 
@@ -159,9 +93,6 @@ fn visit_expr(
     state: &mut DiscoveryState,
     out: &mut Vec<InlineAssertTarget>,
 ) -> Result<(), Error> {
-    // Visit the expr's role first: `Expr::Assert` and
-    // `Expr::AssertForall` may themselves be `#[vcheck]`-marked, so
-    // intercept before recursing into children.
     match expr {
         Expr::Assert(a) => {
             if take_vcheck_attr(&mut a.attrs) {
@@ -192,8 +123,6 @@ fn visit_expr(
         }
         _ => {}
     }
-    // Default recursion: descend into children that can themselves
-    // contain stmts.
     match expr {
         Expr::Block(b) => visit_block(&mut b.block, label, state, out)?,
         Expr::If(i) => {
@@ -275,16 +204,11 @@ fn visit_expr(
                 visit_expr(e, label, state, out)?;
             }
         }
-        // Other shapes don't contain inline asserts in any vstd-shaped
-        // body; conservative no-op default keeps the visitor small.
         _ => {}
     }
     Ok(())
 }
 
-/// Strip a `#[vcheck]` attribute from `attrs`, returning `true` if one
-/// was present. Only removes the first match — duplicates would be a
-/// user error and we let them surface naturally elsewhere.
 fn take_vcheck_attr(attrs: &mut Vec<Attribute>) -> bool {
     if let Some(pos) = attrs.iter().position(attr_is_vcheck) {
         attrs.remove(pos);
@@ -300,9 +224,6 @@ fn build_path_target(
     assert_idx: u32,
     line: u32,
 ) -> Result<InlineAssertTarget, Error> {
-    // Reject the by-prover and assert-by-block forms — neither makes
-    // sense for property-based testing. They have a clear diagnostic
-    // because the user almost certainly wants the plain form here.
     if a.prover.is_some() {
         return Err(Error::new_spanned(
             a.assert_token,
@@ -366,8 +287,6 @@ fn build_forall_target(a: &AssertForall, label: &str) -> Result<InlineAssertTarg
     Ok(InlineAssertTarget {
         enclosing_fn_label: label.to_string(),
         line,
-        // Forall asserts use a (label, line)-keyed test name and don't
-        // need the per-line ordinal. Always 0.
         assert_idx: 0,
         kind: InlineAssertKind::Forall {
             binders,
@@ -377,28 +296,7 @@ fn build_forall_target(a: &AssertForall, label: &str) -> Result<InlineAssertTarg
     })
 }
 
-/// Walk a `Block` and rewrite the path-form `Expr::Assert` at the
-/// given source line and `marker_idx` (0-based ordinal among
-/// `Expr::Assert`s on the same line) into the panicking-check form.
-/// All OTHER `Expr::Assert` and `Expr::AssertForall` expressions in
-/// the body are erased to a `()` no-op — they have no runtime meaning
-/// in the cargo-test module where the checker fn lives, and leaving
-/// them as `assert(...)` / `assert forall ...` would produce raw
-/// Verus syntax that rustc rejects.
-///
-/// Returns `true` iff the targeted rewrite was applied.
-///
-/// Why line-based + ordinal instead of pure ordinal: by the time the
-/// emit pass runs, the `Classified.passthrough_items` have already had
-/// the `#[vcheck]` markers stripped from inline asserts. The
-/// `ContractTarget` clones we emit checker fns from might still carry
-/// the markers (depending on which clone path was used), but we don't
-/// want to depend on that. Instead we identify the assert by its
-/// source line — which is preserved through cloning and stripping —
-/// and use `marker_idx` to disambiguate when multiple `#[vcheck]`-marked
-/// asserts share a line.
-///
-/// Returns `true` if a rewrite was applied.
+/// Keyed by source line since markers may already be stripped; other proof constructs erase to `()`.
 pub fn rewrite_path_assert_at_line(
     block: &mut Block,
     target_line: u32,
@@ -425,9 +323,6 @@ struct LineRewriteState {
 }
 
 fn rewrite_block_for_line(block: &mut Block, st: &mut LineRewriteState) {
-    // Walk every stmt. We don't bail after applying the targeted
-    // rewrite — we keep walking to erase any non-target asserts in
-    // the rest of the body.
     for stmt in block.stmts.iter_mut() {
         rewrite_stmt_for_line(stmt, st);
     }
@@ -446,10 +341,7 @@ fn rewrite_stmt_for_line(stmt: &mut Stmt, st: &mut LineRewriteState) {
 }
 
 fn rewrite_expr_for_line(expr: &mut Expr, st: &mut LineRewriteState) {
-    // Note: we deliberately keep walking after `st.applied` becomes
-    // true. The targeted assert is rewritten exactly once; everything
-    // else is erased to a `()` no-op so the checker fn body is
-    // valid raw Rust outside `verus!{}`.
+    // Keep walking after applying: raw Verus syntax is invalid outside `verus!{}`.
     if let Expr::Assert(a) = expr {
         let assert_line = a.assert_token.span.start().line as u32;
         if !st.applied && assert_line == st.target_line {
@@ -471,31 +363,21 @@ fn rewrite_expr_for_line(expr: &mut Expr, st: &mut LineRewriteState) {
             }
             st.on_line_seen += 1;
         }
-        // Non-target asserts (other lines, or other ordinals on the
-        // same line): erase to a `()` no-op so the checker fn body
-        // doesn't carry raw `assert(...)` syntax outside `verus!{}`.
         let span = expr.span();
         *expr = verus_syn::parse_quote_spanned! { span => () };
         return;
     }
     if let Expr::AssertForall(_) = expr {
-        // Forall-form asserts have a separate standalone harness; in
-        // the checker fn body they're proof-only and erase to nothing.
         let span = expr.span();
         *expr = verus_syn::parse_quote_spanned! { span => () };
         return;
     }
-    // Other Verus-only expression kinds the checker fn's host module
-    // doesn't understand (it lives outside `verus!{...}`). All proof-
-    // mode constructs erase to `()` since they have no runtime
-    // meaning.
     if matches!(expr, Expr::Assume(_) | Expr::RevealHide(_)) {
         let span = expr.span();
         *expr = verus_syn::parse_quote_spanned! { span => () };
         return;
     }
-    // `proof { ... }` blocks parse as `Expr::Unary(UnOp::Proof, ...)`.
-    // Erase them too.
+    // `proof { ... }` parses as a unary op.
     if let Expr::Unary(u) = expr {
         if matches!(u.op, verus_syn::UnOp::Proof(_)) {
             let span = expr.span();
@@ -588,30 +470,7 @@ fn rewrite_expr_for_line(expr: &mut Expr, st: &mut LineRewriteState) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Read-only inline-assert presence scan.
-//
-// Used by the whole-block preprocessor (`vcheck_attr::vcheck_provide_preprocess`)
-// to detect fn bodies that carry stmt-level `#[vcheck] assert(...)` /
-// `#[vcheck] assert forall ...` markers without an item-level `#[vcheck]` on
-// the enclosing fn. Such fns must still be folded into the engine block
-// or the inline-assert harness emitter never sees them and the test is
-// silently dropped.
-//
-// This is a structural mirror of `visit_block` / `visit_expr` above, but:
-//   - it takes `&Block` / `&Expr` (no mutation),
-//   - it stops at the first match (return `true`),
-//   - it ignores assert *contents* — only the presence of the `#[vcheck]`
-//     attribute on `Expr::Assert` / `Expr::AssertForall` matters here.
-//
-// Keep this in lockstep with `visit_expr` when new expression kinds that
-// can host inline asserts are added.
-// ---------------------------------------------------------------------------
-
-/// Return `true` if `block` contains at least one `#[vcheck]`-marked
-/// `assert(...)` or `assert forall |...| ... by { }` statement,
-/// transitively through nested blocks (loops, ifs, match arms,
-/// unsafe blocks, etc.).
+/// Lets the preprocessor fold fns with only inline markers (else tests drop silently); mirror `visit_expr`.
 pub fn block_has_vcheck_inline_assert(block: &Block) -> bool {
     block.stmts.iter().any(stmt_has_vcheck_inline_assert)
 }
@@ -778,7 +637,6 @@ mod tests {
         let mut f = parse_fn("fn caller(x: u32) { let z = x + 1u32; #[vcheck] assert(z > x); }");
         let mut targets = Vec::new();
         discover_in_block(&mut f.block, "caller", &mut targets).unwrap();
-        // The cloned body should no longer carry the #[vcheck] attr.
         for stmt in &f.block.stmts {
             if let Stmt::Expr(Expr::Assert(a), _) = stmt {
                 assert!(
@@ -828,11 +686,7 @@ mod tests {
 
     #[test]
     fn parses_path_then_forall_back_to_back() {
-        // Reproduces the multi-assert scenario: `#[vcheck] assert(...);` then
-        // `assert forall ... by { };` on the next line. This tests that
-        // verus_syn can parse the combination without the verus_spec_check
-        // macro running. If this passes but the real macro emit fails,
-        // the issue is downstream of verus_syn.
+        // Isolates verus_syn parsing from the macro.
         let src = r#"fn caller(x: u32) -> u32 {
                 let r = x + x;
                 #[vcheck] assert(r >= x);
@@ -841,7 +695,6 @@ mod tests {
             }"#;
         let f: ItemFn = verus_syn::parse_str(src)
             .expect("verus_syn must accept #[vcheck] path-form followed by assert forall");
-        // Sanity: round-trip the body and confirm both asserts are still there.
         let txt = quote::quote!(#f).to_string();
         assert!(txt.contains("assert"), "{}", txt);
         assert!(txt.contains("forall"), "{}", txt);
@@ -849,11 +702,7 @@ mod tests {
 
     #[test]
     fn discovery_strip_then_reparse_round_trip() {
-        // Mirror what the production macro does: parse the body,
-        // run discovery (which strips `#[vcheck]`), re-emit via quote!,
-        // then re-parse. The re-parsed AST must still parse cleanly
-        // — if it doesn't, the strip is leaving a malformed token
-        // stream behind. This is the scenario the demo crate hits.
+        // Stripping must not leave a malformed token stream.
         let mut f: ItemFn = verus_syn::parse_str(
             r#"fn caller(x: u32) -> u32 {
                 let r = x + x;
@@ -867,8 +716,6 @@ mod tests {
         discover_in_block(&mut f.block, "caller", &mut targets).unwrap();
         assert_eq!(targets.len(), 1, "should discover the path-form #[vcheck]");
 
-        // Re-emit and re-parse — this is what production does in the
-        // `passthrough_block` of `expand`.
         let txt = quote::quote!(#f).to_string();
         let _re_parsed: ItemFn = verus_syn::parse_str(&txt).unwrap_or_else(|e| {
             panic!(
@@ -881,10 +728,8 @@ mod tests {
 
     #[test]
     fn rewrite_path_assert_replaces_with_panic() {
-        // Note: the rewriter expects the #[vcheck] attr to already be
-        // stripped (rewrite is a separate pass after discovery).
+        // The rewriter runs after discovery has stripped the marker.
         let mut f = parse_fn("fn caller(x: u32) { let z = x + 1u32; assert(z > x); }");
-        // Find the line of the assert
         let assert_line = f
             .block
             .stmts
@@ -916,9 +761,6 @@ mod tests {
 
     #[test]
     fn rewrite_only_targets_indexed_assert() {
-        // Two asserts on different lines. Rewriting line 1, ordinal 0,
-        // should hit the first assert; line 2, ordinal 0 should hit
-        // the second.
         let src = "fn caller(x: u32) {\n    assert(x > 0u32);\n    assert(x < 100u32);\n}";
         let mut f = parse_fn(src);
         let lines: Vec<u32> = f
@@ -938,16 +780,12 @@ mod tests {
             rewrite_path_assert_at_line(&mut f.block, lines[1], 0, "second assert failed");
         assert!(applied);
         let txt = quote::quote!(#f).to_string();
-        // The targeted (second) assert becomes a panicking check; the
-        // first assert is erased to `()` since it's not the target
-        // and Verus syntax (`assert(...)`) is invalid in raw Rust.
         let occurs = txt.matches("__vcheck_check").count();
         assert_eq!(
             occurs, 2,
             "expected exactly one rewrite (2 ident uses): {}",
             txt
         );
-        // The non-target assert is erased to `()`.
         assert!(
             !txt.contains("assert (x > 0u32)") && !txt.contains("assert(x > 0u32)"),
             "non-target assert should be erased: {}",
@@ -958,8 +796,6 @@ mod tests {
             "target assert should be rewritten: {}",
             txt
         );
-        // The targeted panicking check should be present with the
-        // configured message.
         assert!(
             txt.contains("second assert failed"),
             "expected panic message: {}",

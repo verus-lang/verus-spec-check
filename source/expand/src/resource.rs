@@ -1,20 +1,10 @@
 use super::*;
 
-/// Pair each `ParamShape::Resource` permission param with a
-/// `ParamShape::ResourceHandle` (`PPtr<V>`) param of the same `V`, in
-/// signature order, filling `handle_ident` in the resource shape. Returns
-/// the map from permission ident to its shadow-model ident, used by the
-/// clause pre-pass.
-///
-/// Both halves are mandatory: a permission without its handle can't be
-/// coupled to real memory (the harness would have nothing to pass for the
-/// pointer), and a bare `PPtr<V>` without a permission has no
-/// materialization source.
+/// Pairs each permission param with its same-`V` `PPtr<V>` handle; both halves are mandatory.
 pub fn pair_resource_params(
     param_idents: &[Ident],
     param_shapes: &mut [ParamShape],
 ) -> Result<HashMap<String, Ident>, Error> {
-    // Collect handle candidates: (index, V-token-string, tier), unconsumed.
     let mut handle_slots: Vec<(usize, String, ResourceTier, bool)> = Vec::new();
     for (i, shape) in param_shapes.iter().enumerate() {
         if let ParamShape::ResourceHandle { value_ty, tier } = shape {
@@ -59,7 +49,6 @@ its pointer somewhere; add the handle to the signaturs."
         models.insert(perm_ident.to_string(), resource_model_ident(&perm_ident));
     }
 
-    // Any handle left unpaired has no materialization source.
     if let Some((i, v, _, _)) = handle_slots.iter().find(|(_, _, _, used)| !used) {
         return Err(Error::new_spanned(
             &param_idents[*i],
@@ -75,60 +64,35 @@ the harness can materialize coupled state."
     Ok(models)
 }
 
-/// Outcome of the resource clause pre-pass.
 pub enum ResourceClauseDisposition {
-    /// Clause kept (projections rewritten onto shadow models); feed it to
-    /// the normal contract rewriter.
     Keep(Expr),
-    /// Clause is over handle-identity ghost state (`perm.pptr() == ptr`
-    /// etc.) that holds by construction and has no runtime observable —
-    /// drop it. Ensures droppage is counted by the caller so a harness
-    /// whose EVERY ensures clause is dropped errors out as vacuous.
+    /// Handle-identity ghost clause, true by construction; counted so an all-dropped ensures errors as vacuous.
     Skip,
-    /// Clause is a standalone post-state tag (`final(perm).is_init()` /
-    /// `is_uninit()` on a `&mut` permission). Consumed as an observation
-    /// *directive*: it selects the guard transition and read-back protocol
-    /// rather than being asserted (asserting it against the model the tag
-    /// itself produced would be circular). Its claim is still exposed:
-    /// value assertions read through the tag's protocol, and a wrong tag
-    /// surfaces as failing values or Miri-visible leaks/invalid reads.
+    /// Standalone `final(perm).is_*()` tag: selects the observation protocol (asserting it would be circular).
     Directive,
 }
 
-/// Contract-directed post-state tag for a `&mut` permission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourcePostTag {
     Init,
     Uninit,
 }
 
-/// Post-state observation plan accumulated across the ensures clauses of a
-/// fn with `&mut` permission params.
 #[derive(Default)]
 pub struct ResourcePostPlan {
-    /// perm ident -> post-state tag from standalone `final(perm).is_*()`
-    /// directive clauses.
     pub post_tag: HashMap<String, ResourcePostTag>,
-    /// perms whose `final(perm).value()` is projected — forces a certified
-    /// read-back after the call.
+    /// Forces a read-back after the call.
     pub needs_post_value: HashSet<String>,
 }
 
-/// Which contract state a permission projection refers to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceStateRef {
-    /// Bare `perm` — pre and post coincide for shared borrows; ambiguous
-    /// (and rejected) for `&mut`.
+    /// Pre and post coincide for shared borrows; rejected for `&mut`.
     Bare,
-    /// `old(perm)` — pre-call state (the sampled model).
     Old,
-    /// `final(perm)` — post-call state (read-back / directive).
     Final,
 }
 
-/// If `e` (possibly wrapped in `old(..)` / `final(..)` / parens) is a
-/// reference to a known permission param, return its name and which state
-/// the wrapper refers to.
 pub fn resource_receiver(
     e: &Expr,
     models: &HashMap<String, Ident>,
@@ -154,23 +118,7 @@ pub fn resource_receiver(
     }
 }
 
-/// Clause pre-pass for permission params: classify + rewrite each requires/ensures clause BEFORE the
-/// generic `ContractRewriter` sees it.
-///
-///   - pre-state projections (`perm.is_init()` for shared borrows,
-///     `old(perm).value()` etc.) -> exec calls on the `__vcheck_model_<perm>`
-///     shadow binding;
-///   - post-state value projections (`final(perm).value()`, `&mut` only)
-///     -> exec calls on the `__vcheck_post_model_<perm>` read-back binding
-///     (recorded in `plan.needs_post_value`);
-///   - standalone post-state tags (`final(perm).is_init()` /
-///     `is_uninit()`) -> `Directive` (recorded in `plan.post_tag`);
-///   - handle-identity projections (`pptr()`, `ptr()`, `addr()`) -> the
-///     whole clause is dropped (`Skip`): ghost bookkeeping guaranteed by
-///     constructor replay, with no runtime observable;
-///   - anything else that touches the permission (whole-view `perm@`,
-///     `mem_contents()` comparisons, bare `perm` on a `&mut` permission,
-///     `final()` in requires) -> targeted diagnostic.
+/// Classifies and rewrites permission clauses onto shadow models before `ContractRewriter` sees them.
 pub fn rewrite_resource_clause(
     clause: &Expr,
     models: &HashMap<String, Ident>,
@@ -182,12 +130,7 @@ pub fn rewrite_resource_clause(
         return Ok(ResourceClauseDisposition::Keep(clause.clone()));
     }
 
-    // Standalone post-state tag clause? Detected at the top level BEFORE
-    // the projection rewriter runs: `final(perm).is_init()` as a WHOLE
-    // ensures clause is an observation directive, not an assertion.
-    // (Embedded occurrences — `final(perm).is_init() && ...` — are
-    // rejected by the rewriter below: mixing a directive into a boolean
-    // expression has no evaluable meaning.)
+    // Must precede the projection rewriter, which rejects embedded directives.
     if is_ensures {
         let mut top = clause;
         while let Expr::Paren(p) = top {
@@ -242,13 +185,7 @@ permission `{name}`: the ensures clauses claim both `is_init()` and `is_uninit()
             if self.skip || self.err.is_some() {
                 return;
             }
-            // Decompose whole-`MemContents` comparisons BEFORE the
-            // projection walk sees the bare `mem_contents()`/`opt_value()`
-            // call: `recv.opt_value() == MemContents::Init(v)` is
-            // equivalent to `recv.is_init() && recv.value() == v`, and
-            // `== MemContents::Uninit` to `recv.is_uninit()`. (Either
-            // orientation.) This lets contracts like vstd's
-            // `ptr_mut_write` take a direct `#[vcheck]`.
+            // Must precede the projection walk so whole-`MemContents` comparisons decompose.
             if let Expr::Binary(bin) = e {
                 if matches!(bin.op, verus_syn::BinOp::Eq(_)) {
                     let sides = [(&bin.left, &bin.right), (&bin.right, &bin.left)];
@@ -266,7 +203,6 @@ permission `{name}`: the ensures clauses claim both `is_init()` and `is_uninit()
                         };
                         let Some(recv) = recv else { continue };
                         match ctor_side.as_ref() {
-                            // `MemContents::Init(v)` (any path spelling)
                             Expr::Call(call) => {
                                 if let Expr::Path(p) = call.func.as_ref() {
                                     let is_init_ctor = p
@@ -283,7 +219,6 @@ permission `{name}`: the ensures clauses claim both `is_init()` and `is_uninit()
                                     }
                                 }
                             }
-                            // `MemContents::Uninit`
                             Expr::Path(p) => {
                                 let is_uninit_ctor = p
                                     .path
@@ -305,16 +240,12 @@ permission `{name}`: the ensures clauses claim both `is_init()` and `is_uninit()
                     }
                     if let Some(new_e) = rewritten {
                         *e = new_e;
-                        // Recurse into the decomposed form so the
-                        // projections get routed to the shadow model.
                         verus_syn::visit_mut::visit_expr_mut(self, e);
                         return;
                     }
                 }
             }
-            // Whole-view projections of a permission (`perm@`, `perm.view()`,
-            // `perm.deep_view()`) aren't supported: the view is a
-            // `PointsToData`-like struct whose exec mirror doesn't exist yet.
+            // Whole-view has no exec mirror yet.
             let view_inner: Option<Expr> = match e {
                 Expr::View(v) => Some((*v.expr).clone()),
                 Expr::MethodCall(mc)
@@ -341,9 +272,7 @@ permission `{name}`: the ensures clauses claim both `is_init()` and `is_uninit()
                     let mode = *self.modes.get(&name).expect("mode registered per perm");
                     let method = mc.method.to_string();
                     match method.as_str() {
-                        // Handle-identity / provenance ghost state: true by
-                        // construction (the guard materialized the memory
-                        // the permission speaks for), no runtime observable.
+                        // True by construction, no runtime observable.
                         "pptr" | "ptr" | "addr" | "id" | "provenance" => {
                             self.skip = true;
                             return;
@@ -371,10 +300,7 @@ clauses (`pptr()`, `addr()`) are discharged by construction."
                             return;
                         }
                     }
-                    // Which model does the projection read? Shared borrows
-                    // are state-constant: old/final/bare all mean the
-                    // sampled model. `&mut` permissions distinguish states
-                    // and require explicit markers.
+                    // Shared borrows are state-constant; `&mut` requires explicit old/final.
                     let model: Ident = match (mode, sref, self.is_ensures) {
                         (ResourceMode::Ref | ResourceMode::Owned, _, _) => {
                             resource_model_ident(&format_ident!("{}", name))
@@ -409,9 +335,7 @@ requires clause (there is no post-state before the call)."
                                     self.plan.needs_post_value.insert(name.clone());
                                     resource_post_model_ident(&format_ident!("{}", name))
                                 }
-                                // is_init / is_uninit embedded in a larger
-                                // expression: directives must be standalone
-                                // clauses (see the top-level check).
+                                // Directives must be standalone clauses.
                                 _ => {
                                     self.fail(
                                         &*e,
@@ -435,11 +359,7 @@ can't be embedded in a larger expression."
         }
     }
 
-    // Whole-clause `final(perm).mem_contents() == MemContents::Init(v)` /
-    // `== MemContents::Uninit`: decompose at the CLAUSE level, because the
-    // is_init/is_uninit half is a post-state observation directive that
-    // must stand alone. Init(v) registers the tag and leaves the value
-    // comparison as the clause; Uninit is a pure directive.
+    // Clause-level: the is_init/is_uninit half is a directive that must stand alone.
     let mut working = clause.clone();
     if is_ensures {
         let mut top = clause;
@@ -524,9 +444,7 @@ permission `{name}`: the ensures clauses claim both `is_init()` and `is_uninit()
         return Ok(ResourceClauseDisposition::Skip);
     }
 
-    // Leftover bare permission idents (positions the projection rewrite
-    // didn't consume) would reach the generic rewriter as `Option<V>`
-    // sample bindings — a silent type confusion. Reject.
+    // Leftover bare idents would silently become `Option<V>` sample bindings.
     struct BareScan<'a> {
         models: &'a HashMap<String, Ident>,
         found: Option<String>,
@@ -575,7 +493,6 @@ mod resource_param_tests {
             .expect("harness module expected")
     }
 
-    /// The ptr_ref-shaped fn: shared permission + handle + value ensures
     fn read_it_input() -> TokenStream2 {
         quote! {
             #[verifier::external_body]
@@ -599,7 +516,6 @@ mod resource_param_tests {
             "expansion should succeed: {text}"
         );
         let h = harness_of(&text);
-        // Model binding lowers the sampled Option<u32> into the shadow model.
         assert!(
             h.contains("__vcheck_model_perm"),
             "shadow model binding expected: {h}"
@@ -608,7 +524,6 @@ mod resource_param_tests {
             h.contains("exec_mem_contents_from_option"),
             "model lowering expected: {h}"
         );
-        // Materialization via the guard; handle shadowed from it.
         assert!(
             h.contains("VcheckDynResourceGuard"),
             "guard materialization expected: {h}"
@@ -617,21 +532,15 @@ mod resource_param_tests {
             h.contains("__vcheck_guard_perm . handle ()"),
             "handle shadow expected: {h}"
         );
-        // The fn under test receives a minted ZST for the permission.
         assert!(
             h.contains("Tracked :: assume_new ()"),
             "minted Tracked arg expected: {h}"
         );
-        // requires: `perm.is_init()` filters on the model...
         assert!(h.contains("exec_is_init"), "is_init filter expected: {h}");
-        // ...while the handle-identity clause is dropped entirely (no
-        // `.pptr()` projection survives; the `simple_pptr::PPtr` guard
-        // type path is expected).
         assert!(
             !h.contains(". pptr ("),
             "handle-identity clause must be dropped: {h}"
         );
-        // ensures: value projection evaluates against the model.
         assert!(h.contains("exec_value"), "value projection expected: {h}");
     }
 
@@ -672,16 +581,13 @@ mod resource_param_tests {
             "&mut raw shape should expand: {text}"
         );
         let h = harness_of(&text);
-        // Raw-tier materializer + teardown.
         assert!(h.contains("allocate"), "raw allocate expected: {h}");
         assert!(h.contains("deallocate"), "raw deallocate expected: {h}");
         assert!(h.contains("ptr_mut_write"), "raw init-write expected: {h}");
-        // Directive -> guard transition, not an assertion.
         assert!(
             h.contains("mark_init"),
             "is_init directive -> mark_init: {h}"
         );
-        // final(perm).value() -> read-back into the post model.
         assert!(h.contains("read_back"), "read-back expected: {h}");
         assert!(
             h.contains("__vcheck_post_model_perm"),
@@ -690,9 +596,6 @@ mod resource_param_tests {
         assert!(h.contains("ptr_mut_read"), "raw read-back op expected: {h}");
     }
 
-    /// `ptr_mut_read` wrapper shape -- post-state tag `Uninit`
-    /// (a directive, no read-back since no `final().value()` clause) and
-    /// the returned value asserted against the PRE-state model.
     #[test]
     fn mut_permission_read_shape_uninit_directive() {
         let text = expand_text(quote! {
@@ -721,7 +624,6 @@ mod resource_param_tests {
             !h.contains("read_back"),
             "no read-back without final().value(): {h}"
         );
-        // v == old(perm).value() evaluates on the PRE model.
         assert!(h.contains("__vcheck_model_perm"), "pre model expected: {h}");
         assert!(
             h.contains("exec_value"),
@@ -729,7 +631,6 @@ mod resource_param_tests {
         );
     }
 
-    /// Bare `perm.X()` on a `&mut` permission is ambiguous — must error.
     #[test]
     fn mut_permission_bare_projection_rejected() {
         let text = expand_text(quote! {
@@ -749,7 +650,6 @@ mod resource_param_tests {
         );
     }
 
-    /// `final(perm)` in a requires clause is nonsensical — must error.
     #[test]
     fn final_in_requires_rejected() {
         let text = expand_text(quote! {
@@ -766,7 +666,6 @@ mod resource_param_tests {
         );
     }
 
-    /// Conflicting post-state tags — must error.
     #[test]
     fn conflicting_post_tags_rejected() {
         let text = expand_text(quote! {
@@ -786,8 +685,6 @@ mod resource_param_tests {
         assert!(text.contains("conflicting post-state tags"), "{text}");
     }
 
-    /// `final(perm).value()` together with `final(perm).is_uninit()` —
-    /// there is no post-value to read from uninitialized memory.
     #[test]
     fn post_value_of_uninit_rejected() {
         let text = expand_text(quote! {
@@ -806,8 +703,6 @@ mod resource_param_tests {
         assert!(text.contains("no post-state value"), "{text}");
     }
 
-    /// Owned `Tracked<PointsTo<V>>` stays rejected (consumption tracking
-    /// is future work)
     #[test]
     fn owned_permission_still_rejected() {
         let text = expand_text(quote! {
@@ -879,9 +774,6 @@ mod resource_param_tests {
         );
     }
 
-    /// Whole-`MemContents` equality decomposes into the supported
-    /// projections (`is_init() && value() == v` / `is_uninit()`) instead
-    /// of being rejected.
     #[test]
     fn mem_contents_comparison_decomposes_to_projections() {
         let text = expand_text(quote! {

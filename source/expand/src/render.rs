@@ -1,7 +1,4 @@
-//! Token-stream pretty-printing for human consumption.
-//!
-//! Renders a `TokenStream` as indented text. Feeds the expansion snapshot tests and the
-//! `VERUS_SPEC_CHECK_PRINT_EXPANSION` hook in [`crate::expand`].
+//! Pretty-prints a `TokenStream` for snapshot tests and `VERUS_SPEC_CHECK_PRINT_EXPANSION`.
 
 use proc_macro2::{Delimiter, Group, Spacing, TokenStream, TokenTree};
 
@@ -41,7 +38,6 @@ impl R {
         self.out.is_empty() || self.out.ends_with('\n')
     }
 
-    /// True when the previous token glues to whatever comes next.
     fn tight(&self) -> bool {
         matches!(self.prev, P::Tight(_))
     }
@@ -138,8 +134,7 @@ impl R {
                     };
                     self.put(&c.to_string(), ind, sp, k);
 
-                    // Break statements and struct/match fields — but not
-                    // inside parens, so `[AtomicBool; N]` stays inline.
+                    // not inside parens, so `[AtomicBool; N]` stays inline
                     if stmt && !joint && (c == ';' || c == ',') {
                         self.nl();
                     }
@@ -177,8 +172,7 @@ impl R {
                 self.nl();
             }
         } else {
-            // Same indent: a paren group continues the current line. A brace
-            // group inside it still breaks, which is what closures want.
+            // same indent; an inner brace group still breaks, as closures want
             self.put(o, ind, sp, P::Tight('('));
             self.go(g.stream(), ind, false);
             self.put(c, ind, false, P::Word);

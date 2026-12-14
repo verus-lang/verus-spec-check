@@ -1,9 +1,5 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
-// Top-level entry point
-// ---------------------------------------------------------------------------
-
 pub static UNIQUE_ID: AtomicU64 = AtomicU64::new(0);
 
 pub fn fresh_mod_name() -> Ident {
@@ -18,10 +14,7 @@ pub fn expand(input: TokenStream, verified: bool) -> TokenStream {
     };
     let classified = classify(parsed.0);
 
-    // Hard classification errors (e.g. a `#[vcheck]`-marked fn with no
-    // contract clauses) fail the build before any emission — the
-    // alternative was a silent no-harness expansion, which is exactly
-    // the vacuous-green shape this crate exists to prevent.
+    // Fail the build rather than silently emit no harness (vacuous green).
     if !classified.contract_errors.is_empty() {
         let mut out = TokenStream2::new();
         for err in &classified.contract_errors {
@@ -30,17 +23,13 @@ pub fn expand(input: TokenStream, verified: bool) -> TokenStream {
         return out;
     }
 
-    // Build harnesses first; they may produce synthetic spec fns that need
-    // to be appended to the engine input.
+    // Harnesses may produce synthetic spec fns the engine input needs.
     let mut clause_counter: u64 = 0;
     let mut harnesses_tokens: Vec<TokenStream2> = Vec::new();
     let mut synthetic_spec_fns: Vec<TokenStream2> = Vec::new();
     for target in &classified.contract_targets {
-        // Targets that are present only to serve as enclosing-context
-        // for an inline-assert harness: skip the regular harness
-        // emission. The inline-assert harness still fires via
-        // `emit_inline_assert_block`.
-        if target.skip_regular_harness() {
+        // Inline-assert context only; that harness fires via `emit_inline_assert_block`.
+        if target.config().skip_regular_harness {
             continue;
         }
         let out = match emit_harness(
@@ -57,7 +46,6 @@ pub fn expand(input: TokenStream, verified: bool) -> TokenStream {
         synthetic_spec_fns.extend(out.synthetic_spec_fns);
     }
 
-    // Build the engine input: classified.engine_items + synthetic spec fns.
     let engine_items_ts = {
         let items = &classified.engine_items;
         quote! {
@@ -81,7 +69,6 @@ pub fn expand(input: TokenStream, verified: bool) -> TokenStream {
         }
     };
 
-    // Pass-through items.
     let passthrough_block = {
         let items = &classified.passthrough_items;
         quote! {
@@ -91,22 +78,13 @@ pub fn expand(input: TokenStream, verified: bool) -> TokenStream {
         }
     };
 
-    // Does any harness target in this block use the bolero backend? If so we
-    // additionally emit `TypeGenerator` + `VcheckGen` impls for user types (their
-    // feature-gated paths only resolve when a bolero target forced the
-    // `bolero` feature on). Inline-assert targets inherit their enclosing fn's
-    // backend, so scanning `contract_targets` covers them too.
-    // `#[vcheck_cov_fuzz]` runners also decode inputs through the bolero
-    // generator stack, so any cov_fuzz target forces the bolero impls on
-    // user types too.
+    // Bolero impl paths only resolve when a bolero or cov_fuzz target enables the `bolero` feature.
     let wants_bolero = classified
         .contract_targets
         .iter()
-        .any(|t| matches!(t.backend(), crate::vcheck_attr::VcheckBackend::Bolero))
+        .any(|t| matches!(t.config().backend, crate::vcheck_attr::VcheckBackend::Bolero))
         || !classified.cov_fuzz_targets.is_empty();
 
-    // Strategy + Clone/Debug + to_exec converter for each user type, plus the
-    // bolero generator impls when `wants_bolero`.
     let strategy_impls: Result<Vec<TokenStream2>, Error> = classified
         .user_types
         .iter()
@@ -141,9 +119,6 @@ pub fn expand(input: TokenStream, verified: bool) -> TokenStream {
         Err(err) => return err.to_compile_error().into(),
     };
 
-    // Emit `exec_<name>` fns into the harness module so 
-    // contract calls `exec_<name>(..)` resolve. Errors here surface
-    // as compile errors at the macro site.
     let external_companions = {
         let mut out = TokenStream2::new();
         for body in &classified.external_provide_bodies {
@@ -155,48 +130,27 @@ pub fn expand(input: TokenStream, verified: bool) -> TokenStream {
         out
     };
 
-    // Single test module holding strategy/Clone/Debug/converter support AND
-    // the proptest harnesses, so the harnesses can call the generated
-    // `__vcheck_to_exec_*` converters and `vcheck_strategy::<UserType>()` directly.
+    // One module so harnesses can call the generated converters and strategies directly.
     let mod_name = fresh_mod_name();
 
-    // Emit per-fn mutant fns + per-mutant runners + metadata for
-    // `#[vcheck_cov_mutate]`-marked targets. Each marked fn is mutated by
-    // the body-mutator visitor, producing N parallel fns plus N runner
-    // fns. The runners are aggregated via `__vcheck_mutation_report`,
-    // which is a `#[test]` that drives them in-process (no external
-    // tooling).
     let cov_mutate_block: TokenStream2 = match emit_cov_mutate_block(&classified) {
         Ok(ts) => ts,
         Err(e) => return e.to_compile_error().into(),
     };
 
-    // Emit per-fn instrumented twins + coverage-guided runners + metadata
-    // for `#[vcheck_cov_fuzz]`-marked targets, aggregated via the
-    // `__vcheck_cov_fuzz_report` `#[test]` (in-process, no external
-    // tooling — the cov_mutate sibling for branch coverage).
     let cov_fuzz_block: TokenStream2 = match emit_cov_fuzz_block(&classified) {
         Ok(ts) => ts,
         Err(e) => return e.to_compile_error().into(),
     };
 
-    // Kani proof orchestration: when this block contains `mode = "kani"`
-    // targets, emit ONE aggregating `__vcheck_kani_report` test that drives
-    // `cargo kani --tests` as a side run (see runtime::kani_orch), so
-    // plain `cargo test` covers the kani tier under the same interface
-    // as every other mode. The body is cfg-gated on "no engine cfg":
-    //   - the kani side build (`--cfg kani`) must not contain the test
-    //     that spawns it (re-entrancy impossible by construction);
-    //   - cargo-bolero's target discovery executes tests, and must not
-    //     trip a minutes-long proof run.
-    // Under miri the report is ignored (miri's isolation forbids
-    // subprocesses), matching the cov_fuzz report convention.
+    // Kani report is gated off under engine cfgs: the kani side build must not respawn itself,
+    // and cargo-bolero target discovery must not trigger a proof run.
     let kani_report_block: TokenStream2 = {
         let names: Vec<String> = classified
             .contract_targets
             .iter()
-            .filter(|t| !t.skip_regular_harness())
-            .filter(|t| matches!(t.bolero_mode(), Some(crate::vcheck_attr::VcheckBoleroMode::Kani)))
+            .filter(|t| !t.config().skip_regular_harness)
+            .filter(|t| matches!(t.config().bolero_mode, Some(crate::vcheck_attr::VcheckBoleroMode::Kani)))
             .map(vcheck_harness_name)
             .collect();
         if names.is_empty() {
@@ -225,9 +179,6 @@ pub fn expand(input: TokenStream, verified: bool) -> TokenStream {
         }
     };
 
-    // Build the inline-assert harness block: emits checker fns +
-    // `#[test]`s for `#[vcheck]`-marked asserts inside fn bodies. Returns
-    // empty when there are no inline-assert targets.
     let inline_assert_block: TokenStream2 = match emit_inline_assert_block(&classified) {
         Ok(ts) => ts,
         Err(e) => return e.to_compile_error().into(),
@@ -249,20 +200,9 @@ pub fn expand(input: TokenStream, verified: bool) -> TokenStream {
             mod #mod_name {
                 use super::*;
                 use ::verus_spec_check::proptest::prelude::*;
-                // Bring vstd-side exec_spec traits into scope so method
-                // calls like `.exec_len()`, `.exec_index(...)`,
-                // `.exec_count(...)` resolve to their trait impls. The
-                // emitted impl declarations use absolute paths
-                // (`::verus_spec_check_vstd_ext::*`), but method calls in
-                // rewritten contract expressions need a `use` to find
-                // the trait.
+                // Method calls in rewritten contracts need the exec_spec traits in scope.
                 use ::verus_spec_check_vstd_ext::*;
-                // The BTreeMap/BTreeSet exec companions live in the
-                // runtime crate (vstd's `DeepView for BTree*` is
-                // ghost-gated, so vstd_ext can't host them; see the
-                // `VcheckBTreeMapExec` docs). Their `&BTreeMap`/`&BTreeSet`
-                // receivers are disjoint from the vstd_ext impls, so both
-                // glob imports coexist without ambiguity.
+                // BTree* companions live in the runtime crate since vstd's `DeepView for BTree*` is ghost-gated.
                 use ::verus_spec_check::{VcheckBTreeMapExec, VcheckBTreeSetExec};
                 #strategy_block
                 #external_companions
@@ -275,10 +215,6 @@ pub fn expand(input: TokenStream, verified: bool) -> TokenStream {
         }
     };
 
-    // Inspection hook: when VERUS_SPEC_CHECK_PRINT_EXPANSION is set, print the
-    // pretty-printed generated test module to stderr so the harnesses
-    // can be inspected without a full `cargo expand` (which also
-    // expands proptest's internals and the `#[test]` plumbing).
     maybe_print_expansion(&mod_name, &test_mod);
 
     let combined = quote! {
@@ -290,16 +226,8 @@ pub fn expand(input: TokenStream, verified: bool) -> TokenStream {
     combined.into()
 }
 
-/// When `VERUS_SPEC_CHECK_PRINT_EXPANSION` is set (to anything but `0`), print
-/// the pretty-printed generated test module to stderr, bracketed by
-/// `<pkg>.<mod_name>` markers.
-///
-/// Runs at macro-expansion time, so a fresh compile of the annotated
-/// crate is required to see output; force one with e.g.:
-///
-/// ```bash
-/// cargo clean -p mycrate && VERUS_SPEC_CHECK_PRINT_EXPANSION=1 cargo check
-/// ```
+/// Prints the generated test module to stderr when `VERUS_SPEC_CHECK_PRINT_EXPANSION` is set (not `0`).
+/// Runs at expansion time, so a fresh compile is needed to see output.
 fn maybe_print_expansion(mod_name: &Ident, test_mod: &TokenStream2) {
     if test_mod.is_empty() {
         return;
@@ -309,8 +237,7 @@ fn maybe_print_expansion(mod_name: &Ident, test_mod: &TokenStream2) {
         Some(v) if v == "0" => return,
         Some(_) => {}
     }
-    // CARGO_PKG_NAME here is the crate currently being *compiled* (the
-    // user's crate), not this proc-macro crate.
+    // The crate being compiled, not this proc-macro crate.
     let pkg = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "unknown".to_string());
     eprintln!(
         "// ==== verus-spec-check expansion: {pkg}.{mod_name} ====\n{}\

@@ -1,7 +1,6 @@
 mod common;
 use common::*;
 
-// Shared snippet: harness gate + verify gate at the bottom of this file.
 fn path_form_snippet() -> String {
     vcheck_code! {
         pub open spec fn spec_safe_div(num: u32, den: u32) -> u32 {
@@ -29,7 +28,6 @@ test_verify_one_file! {
     #[test] verify_path_form_assert path_form_snippet() => VerifyOutcome::Verifies
 }
 
-// Forall-form on its own: contract harness + sampled-predicate harness.
 test_vcheck_one_file! {
     #[test] forall_form_assert vcheck_code! {
         #[vcheck]
@@ -46,7 +44,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::Pass { harnesses: 2 }
 }
 
-// Both forms in one fn: each assert gets an independent harness.
+// Each assert gets an independent harness.
 test_vcheck_one_file! {
     #[test] both_forms_in_one_fn vcheck_code! {
         #[vcheck]
@@ -64,9 +62,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::Pass { harnesses: 3 }
 }
 
-// A path-form assert that is actually false must be caught. Guards
-// against the inline-assert harness degrading into a no-op (which the
-// all-passing cases above could not distinguish).
+// Guards against the inline-assert harness degrading into a no-op.
 test_vcheck_one_file! {
     #[test] false_path_assert_is_caught vcheck_code! {
         #[vcheck]
@@ -75,7 +71,6 @@ test_vcheck_one_file! {
             ensures r == x / 2u32,
         {
             let result = x / 2u32;
-            // FALSE for any sampled x >= 2.
             #[vcheck] assert(result == x);
             result
         }

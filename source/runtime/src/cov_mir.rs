@@ -1,63 +1,11 @@
-//! MIR branch-manifest resolution for external `#[vcheck_cov_fuzz]` targets.
-//!
-//! The `verus-spec-check-covdriver` binary (source/covdriver) compiles the
-//! crate graph — including core/alloc/std via `-Z build-std` — as a
-//! plain `cargo check` and records, for every function whose def-path
-//! ends in a requested needle, its MIR `SwitchInt` branch-arm inventory.
-//! This module builds/drives that pass and matches
-//! `assume_specification` target paths against the recorded def-paths.
-//!
-//! ## Why
-//!
-//! llvm-cov identity is reconstructed AFTER codegen, where inlining
-//! erases whole function records; def-paths exist BEFORE codegen, by
-//! construction. The immediate classification:
-//!
-//! - a target that resolves to a def with ZERO branch terminators is
-//!   **branchless** — there is nothing for branch coverage to measure,
-//!   and reporting it "unavailable" (a strict failure) was false
-//!   accounting (`<i8 as Clone>::clone`, `Vec::new`, `default`, ...);
-//! - a target that resolves WITH branch arms but has no llvm-cov record
-//!   stays fail-closed unavailable, now with the honest reason: the
-//!   arms exist, the LLVM tier lost them;
-//! - a target that does not resolve stays fail-closed with a precise
-//!   "no def-path match" reason.
-//!
-//! ## Def-path grammar (validated against the pinned nightly)
-//!
-//! ```text
-//! num::<impl i64>::checked_add                     primitive inherent
-//! slice::<impl [T]>::first                         slice inherent
-//! vec::Vec::<T, A>::push                           container inherent
-//! <vec::Vec<T, A> as core::ops::Deref>::deref      trait impl (as-form)
-//! clone::impls::<impl clone::Clone for i8>::clone  trait impl (for-form)
-//! mem::swap                                        free fn
-//! ```
-//!
-//! Target paths (from `assume_specification`) look like:
-//!
-//! ```text
-//! <i64>::checked_add     u8::trailing_zeros     Vec::<T,A>::push
-//! <i8 as Clone>::clone   <[T]>::first           core::mem::swap::<T>
-//! ```
-//!
-//! Matching is a component-wise suffix comparison of normalized path
-//! components (generic args stripped, slice/tuple element types erased,
-//! trait tags compared by final trait-path segment). Fail-closed:
-//! ambiguity is reported, never guessed through.
+//! Resolves `assume_specification` targets to MIR def-paths (via covdriver) to count branch arms before inlining erases them.
+//! Matching is component-wise suffix comparison; ambiguity fails closed, never guessed through.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-// ---------------------------------------------------------------------------
-// Data model
-// ---------------------------------------------------------------------------
-
-/// Source anchor of one branch arm: the start position of the arm's
-/// target-block span. The consumer maps it against llvm-cov REGION
-/// records (each match arm's body is its own counted region) to
-/// witness whether the arm executed.
+/// Start of an arm's target-block span, matched against llvm-cov region records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MirArmSpan {
     pub file: String,
@@ -66,17 +14,13 @@ pub(crate) struct MirArmSpan {
 }
 
 impl MirArmSpan {
-    /// Parse a rustc diagnostic span string:
-    /// `path/to/file.rs:5:8: 5:15` (file, start line:col, end line:col).
-    /// Only the START anchor matters for region containment.
+    /// Parses `file.rs:5:8: 5:15`; only the start anchor matters.
     pub(crate) fn parse(s: &str) -> Option<MirArmSpan> {
-        // Split off the trailing " l2:c2" end position first.
         let start_part = match s.rfind(": ") {
             Some(pos) => &s[..pos],
             None => s,
         };
-        // start_part = "path:line:col" — split from the right (paths
-        // may contain colons only on non-unix; good enough here).
+        // Paths may contain colons only on non-unix; good enough here.
         let mut it = start_part.rsplitn(3, ':');
         let col: u32 = it.next()?.trim().parse().ok()?;
         let line: u32 = it.next()?.trim().parse().ok()?;
@@ -88,53 +32,34 @@ impl MirArmSpan {
     }
 }
 
-/// One function the covdriver inventoried.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MirEntry {
-    /// `<crate>::<def_path>` — e.g. `core::num::<impl i64>::checked_add`.
+    /// e.g. `core::num::<impl i64>::checked_add`.
     pub full_path: String,
-    /// Total `SwitchInt` successor edges in `optimized_mir` (the MIR
-    /// codegen consumes), excluding unreachable `otherwise` edges of
-    /// exhaustive matches. Zero means branchless in the artifact.
+    /// `SwitchInt` edges in `optimized_mir`, excluding unreachable `otherwise` edges.
     pub branch_arms: u64,
-    /// One anchor per arm, ordered (switch order, successor order).
-    /// Empty when the manifest predates the arm-span format (the
-    /// cache key prevents that) or spans failed to parse.
     pub arm_spans: Vec<MirArmSpan>,
 }
 
-/// Outcome of resolving one target path against the manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MirResolution {
-    /// Resolved to exactly one def (or several that agree) with zero
-    /// branch arms: nothing for branch coverage to measure.
     Branchless { def_path: String },
-    /// Resolved with a non-empty arm inventory.
     Branches {
         def_path: String,
         arms: u64,
         arm_spans: Vec<MirArmSpan>,
     },
-    /// More than one def matched and they disagree — fail closed.
     Ambiguous { candidates: Vec<String> },
-    /// No def-path in the manifest matches the target.
     Unresolved,
 }
 
-// ---------------------------------------------------------------------------
-// Path normalization + matching
-// ---------------------------------------------------------------------------
-
-/// A normalized path component: the comparable base name plus an
-/// optional trait tag (final segment of the trait path) for trait-impl
-/// components. Inherent and trait components never match each other.
+/// Inherent and trait components never match each other.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Component {
     base: String,
     trait_tag: Option<String>,
 }
 
-/// Split a path on `::` at bracket depth zero (`<>`/`[]`/`()`).
 fn split_components(path: &str) -> Vec<&str> {
     let bytes = path.as_bytes();
     let mut out = Vec::new();
@@ -158,9 +83,7 @@ fn split_components(path: &str) -> Vec<&str> {
     out.into_iter().filter(|s| !s.is_empty()).collect()
 }
 
-/// Base name of a type expression: last path segment, generic args
-/// stripped; slice/array and tuple types erase their element types
-/// (`[T]` and `[u8]` both compare as `[_]`).
+/// Slice and tuple element types are erased (`[T]` and `[u8]` both compare as `[_]`).
 fn type_base(ty: &str) -> String {
     let ty = ty.trim();
     if ty.starts_with('[') {
@@ -169,10 +92,7 @@ fn type_base(ty: &str) -> String {
     if ty.starts_with('(') {
         return "(_)".to_string();
     }
-    // In a type expression, `::<...>` is a turbofish attached to the
-    // preceding type name, not a path component. Canonicalizing only that
-    // boundary keeps ordinary module separators intact while making vstd
-    // spellings such as `BTreeMap::<K, V, A>` compare as `BTreeMap`.
+    // A `::<` is a turbofish, not a module separator, so `BTreeMap::<K, V>` compares as `BTreeMap`.
     let canonical = ty.replace("::<", "<");
     let last = split_components(&canonical)
         .into_iter()
@@ -186,22 +106,16 @@ fn type_base(ty: &str) -> String {
     base.trim().to_string()
 }
 
-/// Final segment of a trait path (`core::ops::Deref` -> `Deref`).
-/// Trait tags are compared by this segment because the two sides spell
-/// traits differently (`Clone` vs `clone::Clone` vs `core::clone::Clone`).
+/// Sides spell traits differently (`Clone` vs `core::clone::Clone`), so only the last segment is compared.
 fn trait_tag(trait_path: &str) -> String {
     type_base(trait_path)
 }
 
-/// Normalize one raw component. `is_first` distinguishes a target
-/// path's leading qualified-self (`<i64>::checked_add`) from an
-/// interior pure-generic-args segment (`Vec::<T, A>::push`), which is
-/// skipped entirely (`None`).
+/// `is_first` separates a leading qualified self (`<i64>::f`) from interior generic args, which yield `None`.
 fn normalize_component(raw: &str, is_first: bool) -> Option<Component> {
     let raw = raw.trim();
     if let Some(inner) = raw.strip_prefix('<').and_then(|r| r.strip_suffix('>')) {
         let inner = inner.trim();
-        // `<impl Trait for Type>` / `<impl Type>` (def-path impl form).
         if let Some(rest) = inner.strip_prefix("impl ") {
             return Some(match rest.split_once(" for ") {
                 Some((trait_path, self_ty)) => Component {
@@ -214,21 +128,18 @@ fn normalize_component(raw: &str, is_first: bool) -> Option<Component> {
                 },
             });
         }
-        // `<Type as Trait>` (qualified form, both sides use it).
         if let Some((self_ty, trait_path)) = inner.split_once(" as ") {
             return Some(Component {
                 base: type_base(self_ty),
                 trait_tag: Some(trait_tag(trait_path)),
             });
         }
-        // Leading `<Type>`: a target path's qualified self.
         if is_first {
             return Some(Component {
                 base: type_base(inner),
                 trait_tag: None,
             });
         }
-        // Interior `<T, A>`: generic arguments — not a path component.
         return None;
     }
     Some(Component {
@@ -237,8 +148,6 @@ fn normalize_component(raw: &str, is_first: bool) -> Option<Component> {
     })
 }
 
-/// Normalize a whole path into comparable components (generic-args
-/// segments dropped).
 fn normalize_path(path: &str) -> Vec<Component> {
     let raw = split_components(path);
     let mut out = Vec::with_capacity(raw.len());
@@ -250,10 +159,7 @@ fn normalize_path(path: &str) -> Vec<Component> {
     out
 }
 
-/// Whether `entry_path` matches `target_path`: every normalized target
-/// component must equal the corresponding entry component, aligned at
-/// the end. The target is the shorter spelling (`u8::trailing_zeros`),
-/// the entry the fully-qualified one (`core::num::<impl u8>::trailing_zeros`).
+/// Target components must equal the entry's, aligned at the end.
 fn entry_matches(target: &[Component], entry_path: &str) -> bool {
     if target.is_empty() {
         return false;
@@ -269,7 +175,6 @@ fn entry_matches(target: &[Component], entry_path: &str) -> bool {
         .all(|(want, got)| want == got)
 }
 
-/// Resolve one target path against the manifest entries.
 pub(crate) fn resolve(target_path: &str, entries: &[MirEntry]) -> MirResolution {
     let target = normalize_path(target_path);
     let matches: Vec<&MirEntry> = entries
@@ -280,16 +185,13 @@ pub(crate) fn resolve(target_path: &str, entries: &[MirEntry]) -> MirResolution 
         [] => MirResolution::Unresolved,
         [one] => single(one),
         many => {
-            // Several defs matched (e.g. one per monomorphization-free
-            // duplicate across the graph). Agreement lets us classify;
-            // disagreement is reported, never guessed through.
+            // Agreeing duplicates classify; disagreement is reported, never guessed through.
             let all_branchless = many.iter().all(|e| e.branch_arms == 0);
             let all_branchy = many.iter().all(|e| e.branch_arms > 0);
             if all_branchless {
                 single(many[0])
             } else if all_branchy {
-                // Report the widest inventory (fail-closed direction:
-                // more arms unmeasured, not fewer).
+                // Widest inventory is the fail-closed direction.
                 let widest = many
                     .iter()
                     .max_by_key(|e| e.branch_arms)
@@ -318,41 +220,23 @@ fn single(entry: &MirEntry) -> MirResolution {
     }
 }
 
-/// Final path segment of a target path — the covdriver needle.
 pub(crate) fn needle_of(target_path: &str) -> Option<String> {
     normalize_path(target_path).pop().map(|c| c.base)
 }
 
-// ---------------------------------------------------------------------------
-// Orchestration: build covdriver, run the analysis pass, load fragments
-// ---------------------------------------------------------------------------
-
-/// Whether `VERUS_SPEC_CHECK_COVEXT_MIR=0` disables the manifest pass (targets
-/// keep their plain LLVM-tier reasons).
 fn mir_disabled() -> bool {
     matches!(std::env::var("VERUS_SPEC_CHECK_COVEXT_MIR"), Ok(v) if v == "0")
 }
 
-/// Defuse compiler diagnostics before embedding them in OUR diagnostic
-/// strings: downstream tooling (including this repo's own fixture
-/// harness) greps combined test output for build-failure markers
-/// (`could not compile`, `error[...]`), and a verbatim quoted child
-/// build error makes a perfectly healthy test run look like a fixture
-/// build failure.
+/// Tooling greps test output for `could not compile`/`error[`, so quoted child errors must be defused.
 pub(crate) fn sanitize_compiler_output(s: &str) -> String {
     s.replace("error[", "error(")
         .replace("could not compile", "could not build")
 }
 
-/// Stable hash of the needle set — keys the manifest cache: cargo's
-/// incremental check reruns rustc only for changed crates, so a changed
-/// needle set must get a fresh target dir (otherwise cached crates
-/// would silently emit no fragments for the new needles).
+/// Keys the cache dir: incremental check would silently emit no fragments for new needles.
 fn needles_key(needles: &BTreeSet<String>) -> String {
-    // The "v3" salt keys the manifest FORMAT and orphans every keyed
-    // dir written before the cold-rebuild rule below (regenerations
-    // over a warm cargo cache produced silently incomplete manifests —
-    // fragments exist only for crates rustc actually recompiled).
+    // Bump the salt on manifest format changes to orphan old dirs.
     let joined = needles
         .iter()
         .map(String::as_str)
@@ -361,11 +245,7 @@ fn needles_key(needles: &BTreeSet<String>) -> String {
     crate::cov_fuzz::covext_target_file_key(&format!("v3-arm-spans\n{joined}"))
 }
 
-/// Content the completion stamp must carry: a fingerprint of the DRIVER
-/// that wrote the fragments. Mtime comparison is not enough — a stamp
-/// and a rebuilt driver can share a timestamp (observed at
-/// minute-granularity), silently validating fragments from an older
-/// driver version.
+/// Mtime is not enough: a stamp and rebuilt driver can share a timestamp.
 fn driver_fingerprint(driver: &Path) -> String {
     let meta = driver.metadata().ok();
     let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -377,10 +257,7 @@ fn driver_fingerprint(driver: &Path) -> String {
     format!("driver:{len}:{mtime}")
 }
 
-/// Build (once) and locate the covdriver binary. The sources live next
-/// to this crate in the verus-spec-check checkout — resolvable for path-dep
-/// consumers (the vstd overlay); a registry consumer degrades with an
-/// explanatory reason.
+/// Sources must be in a verus-spec-check checkout; registry consumers get an explanatory reason.
 pub(crate) fn covdriver_binary(
     scratch: &Path,
     nightly_rustc: &Path,
@@ -396,10 +273,7 @@ pub(crate) fn covdriver_binary(
     }
     let target_dir = scratch.join("covdriver-build");
     let binary = target_dir.join("debug/verus-spec-check-covdriver");
-    // ALWAYS build: cargo's incremental no-op costs ~a second, while an
-    // exists-check would silently keep serving a STALE driver after its
-    // sources change — which then writes old-format manifest fragments
-    // under a fresh stamp (observed: fragments without arm spans).
+    // Always build: an exists-check would keep serving a stale driver after source changes.
     if !binary.is_file() {
         crate::cov_fuzz_ext::progress(
             "verus_spec_check cov_fuzz: building the MIR manifest driver (nightly + \
@@ -410,13 +284,7 @@ pub(crate) fn covdriver_binary(
         .args(["build", "--manifest-path"])
         .arg(covdriver_dir.join("Cargo.toml"))
         .env("CARGO_TARGET_DIR", &target_dir)
-        // The driver builds against rustc_private on the NIGHTLY
-        // toolchain; inherited pins/flags from the outer build are for
-        // the outer toolchain. RUSTC is PINNED to the probed nightly's
-        // own compiler: `rustup run nightly cargo` otherwise resolves
-        // `rustc` from PATH, and in shadowed-PATH environments (nix dev
-        // shells, wrapper setups) that is a STABLE compiler which
-        // rejects `#![feature(rustc_private)]` (E0554).
+        // Pin RUSTC to the nightly; PATH may hold a stable rustc that rejects `rustc_private` (E0554).
         .env("RUSTC", nightly_rustc)
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
@@ -438,11 +306,7 @@ pub(crate) fn covdriver_binary(
     }
 }
 
-/// Produce (or reuse) the MIR manifest for `crate_dir` covering
-/// `needles`, and load its entries. The analysis pass is one
-/// `cargo check -Z build-std` with covdriver as `RUSTC_WRAPPER`; its
-/// fragments are cached under a needle-set-keyed directory and stamped
-/// on completion, so repeated audits skip the pass entirely.
+/// One `cargo check -Z build-std` with covdriver as `RUSTC_WRAPPER`; cached per needle set and stamped.
 pub(crate) fn mir_entries(
     crate_dir: &str,
     host: &str,
@@ -463,23 +327,14 @@ pub(crate) fn mir_entries(
     let out_dir = keyed.join("manifests");
     let stamp = keyed.join("manifest-complete.stamp");
 
-    // The driver is (re)built first so the stamp can be validated
-    // against it: the stamp records the exact driver fingerprint that
-    // wrote the fragments, and fragments from any OTHER driver build
-    // are regenerated rather than trusted (they may predate the current
-    // manifest format).
+    // Fragments from any other driver build are regenerated, not trusted.
     let driver = covdriver_binary(&scratch, nightly_rustc, nightly_cargo)?;
     let expected_stamp = driver_fingerprint(&driver);
     let stamp_is_fresh = std::fs::read_to_string(&stamp)
         .map(|content| content == expected_stamp)
         .unwrap_or(false);
 
-    // Opt-in scratch pruning (`VERUS_SPEC_CHECK_COV_PRUNE=1`): remove SIBLING
-    // keyed dirs whose stamp does not match the current driver
-    // fingerprint — stale needle sets and old driver versions, each
-    // ~1 GiB of reproducible cargo cache. Opt-in because concurrent
-    // report processes may legitimately be using a different needle
-    // set; the audit script (a single campaign process) enables it.
+    // Opt-in: concurrent report processes may be using a different needle set.
     if matches!(std::env::var("VERUS_SPEC_CHECK_COV_PRUNE"), Ok(v) if !v.is_empty() && v != "0") {
         if let Ok(dir) = std::fs::read_dir(&scratch) {
             for item in dir.flatten() {
@@ -505,12 +360,7 @@ pub(crate) fn mir_entries(
     if !stamp_is_fresh {
         let _ = std::fs::remove_dir_all(&out_dir);
         let _ = std::fs::remove_file(&stamp);
-        // The keyed CARGO TARGET DIR must go too: fragments are emitted
-        // only when rustc actually RUNS for a crate, and an incremental
-        // re-check skips every unchanged crate — regenerating fragments
-        // over a warm cache silently yields a manifest missing
-        // core/alloc/std (observed). Full recheck costs minutes, but a
-        // silently incomplete manifest mis-resolves every std target.
+        // Fragments are emitted only when rustc runs, so a warm cache yields an incomplete manifest.
         let _ = std::fs::remove_dir_all(keyed.join("target"));
         std::fs::create_dir_all(&out_dir).map_err(|e| format!("create {out_dir:?}: {e}"))?;
         let needles_file = keyed.join("needles.txt");
@@ -534,8 +384,7 @@ pub(crate) fn mir_entries(
             .env("VERUS_SPEC_CHECK_COVDRIVER_OUT", &out_dir)
             .env("VERUS_SPEC_CHECK_COVDRIVER_NEEDLES", &needles_file)
             .env("VERUS_SPEC_CHECK_COVDRIVER_SYSROOT", nightly_sysroot)
-            // The wrapper IS the nightly compiler; outer pins would
-            // fight it (same rationale as the instrumented side builds).
+            // The wrapper is the nightly compiler; outer pins would fight it.
             .env_remove("RUSTC")
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
@@ -555,9 +404,7 @@ pub(crate) fn mir_entries(
     load_entries(&out_dir)
 }
 
-/// Parse every manifest fragment in `out_dir`. Fail-closed: a malformed
-/// fragment is an error, not a silent skip — a truncated manifest must
-/// not quietly reclassify targets.
+/// Fail-closed: a truncated manifest must not quietly reclassify targets.
 fn load_entries(out_dir: &Path) -> Result<Vec<MirEntry>, String> {
     let mut entries = Vec::new();
     let dir = std::fs::read_dir(out_dir).map_err(|e| format!("read {out_dir:?}: {e}"))?;
@@ -582,9 +429,7 @@ fn load_entries(out_dir: &Path) -> Result<Vec<MirEntry>, String> {
             let arms = entry["branch_arms"]
                 .as_u64()
                 .ok_or_else(|| format!("manifest fragment {path:?} entry missing `branch_arms`"))?;
-            // Flatten per-switch arm spans in order. Parse failures are
-            // fail-closed at the CONSUMER (arm witnessing requires
-            // exactly `arms` parsed spans), not silently dropped here.
+            // Parse failures are caught by the consumer, which requires exactly `arms` spans.
             let mut arm_spans = Vec::new();
             if let Some(switches) = entry["switches"].as_array() {
                 for switch in switches {
@@ -613,12 +458,6 @@ fn load_entries(out_dir: &Path) -> Result<Vec<MirEntry>, String> {
     Ok(entries)
 }
 
-// ---------------------------------------------------------------------------
-// Tests: matching against def-path shapes captured from the pinned
-// nightly (the covdriver smoke fixtures) and the vstd target spellings
-// from the campaign logs.
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,17 +479,14 @@ mod tests {
         assert_eq!(s.line, 643);
         assert_eq!(s.col, 9);
         assert!(s.file.ends_with("core/src/option.rs"));
-        // Relative path form.
         let s = MirArmSpan::parse("src/lib.rs:5:8: 5:15").expect("parses");
         assert_eq!((s.line, s.col), (5, 8));
         assert_eq!(s.file, "src/lib.rs");
-        // Garbage stays None.
         assert!(MirArmSpan::parse("no-span-here").is_none());
         assert!(MirArmSpan::parse("").is_none());
     }
 
-    /// The manifest corpus: real def-path shapes observed from the
-    /// covdriver build-std smoke run.
+    /// Real def-path shapes from the covdriver build-std smoke run.
     fn corpus() -> Vec<MirEntry> {
         vec![
             entry("core::num::<impl i64>::checked_add", 2),
@@ -696,8 +532,7 @@ mod tests {
 
     #[test]
     fn qualified_primitive_inherent_resolves_and_rejects_lookalikes() {
-        // `<i64>::checked_add` must match the primitive inherent impl,
-        // NOT `NonZero::<u8>::checked_add`.
+        // Must not match `NonZero::<u8>::checked_add`.
         assert_eq!(
             resolve("<i64>::checked_add", &corpus()),
             MirResolution::Branches {
@@ -718,7 +553,7 @@ mod tests {
                 arm_spans: vec![]
             }
         );
-        // `Vec::<T>::new` must match `vec::Vec`, not `raw_vec::RawVec`.
+        // Must not match `raw_vec::RawVec`.
         assert_eq!(
             resolve("Vec::<T>::new", &corpus()),
             MirResolution::Branchless {
@@ -761,7 +596,6 @@ mod tests {
                 def_path: "alloc::<vec::Vec<T> as core::default::Default>::default".into()
             }
         );
-        // An inherent target must not match a trait-impl def.
         assert_eq!(resolve("i8::clone", &corpus()), MirResolution::Unresolved);
     }
 
@@ -815,7 +649,6 @@ mod tests {
             panic!("disagreeing duplicates must be ambiguous");
         };
         assert_eq!(candidates.len(), 2);
-        // Agreeing branchy duplicates resolve to the widest inventory.
         let agree = vec![entry("a::Widget::step", 2), entry("b::Widget::step", 3)];
         assert_eq!(
             resolve("Widget::step", &agree),

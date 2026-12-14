@@ -2,8 +2,7 @@
 
 pub mod resource;
 
-// Flat re-export of every `pub` item under `exec_spec` so the engine's
-// `::verus_spec_check_vstd_ext::ExecSpecType` paths resolve.
+// Flat re-export so the engine's `::verus_spec_check_vstd_ext::ExecSpec*` paths resolve.
 pub use vstd::contrib::exec_spec::*;
 
 pub fn exec_mem_contents_from_option<T>(o: Option<T>) -> ExecMemContents<T> {

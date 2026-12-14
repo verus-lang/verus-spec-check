@@ -1,7 +1,5 @@
 use super::*;
-/// Item parsing & classification
 
-/// Custom parser for a list of items.
 pub struct VcheckItems(pub Vec<Item>);
 
 impl Parse for VcheckItems {
@@ -14,8 +12,7 @@ impl Parse for VcheckItems {
     }
 }
 
-/// Either or enum the user defined; carried with us so we can emit
-/// strategy impls.
+/// User-defined struct or enum, kept for strategy emission.
 #[derive(Clone)]
 pub enum UserType {
     Struct(ItemStruct),
@@ -23,8 +20,7 @@ pub enum UserType {
 }
 
 impl UserType {
-    #[allow(dead_code)]
-    fn name(&self) -> &Ident {
+    pub fn name(&self) -> &Ident {
         match self {
             UserType::Struct(s) => &s.ident,
             UserType::Enum(e) => &e.ident,
@@ -32,170 +28,89 @@ impl UserType {
     }
 }
 
-/// A contract-bearing function we need to emit a harness for. Free fns and
-/// `&self`-receiver methods on user-defined `Exec*` types are both supported.
+/// Harness options read from a target's `#[vcheck(...)]` marker.
+#[derive(Clone, Copy, Default)]
+pub struct TargetConfig {
+    /// Emitted as `#[cfg_attr(miri, ignore)]`.
+    pub miri_skip: bool,
+    pub backend: crate::vcheck_attr::VcheckBackend,
+    /// `None` on the proptest backend; both modes emit identical code.
+    pub bolero_mode: Option<crate::vcheck_attr::VcheckBoleroMode>,
+    /// Only here as an inline-assert context; no regular `vcheck_<fn>` harness.
+    pub skip_regular_harness: bool,
+}
+
+impl TargetConfig {
+    pub fn from_attrs(attrs: &[verus_syn::Attribute]) -> Self {
+        use crate::vcheck_attr as attr;
+        TargetConfig {
+            miri_skip: attr::vcheck_miri_mode_from_attrs(attrs).should_skip_under_miri(),
+            backend: attr::vcheck_backend_from_attrs(attrs),
+            bolero_mode: attr::vcheck_bolero_mode_from_attrs(attrs),
+            skip_regular_harness: attr::attrs_have_skip_regular_harness_sentinel(attrs),
+        }
+    }
+}
+
+/// Contract-bearing free fn or `&self` method on an `Exec*` type.
 #[derive(Clone)]
 pub enum ContractTarget {
-    /// A free `fn` with at least one of `requires` / `ensures`.
     FreeFn {
         item_fn: ItemFn,
-        /// `true` when the source attribute carried `miri = "skip"`.
-        /// Propagated to harness emission as `#[cfg_attr(miri, ignore)]`.
-        miri_skip: bool,
-        /// Which VCHECK backend the source attribute selected
-        /// (`#[vcheck(mode = "...")]` or the legacy `#[vcheck(backend = "...")]`).
-        /// Defaults to `Proptest`. Threaded to harness emission.
-        backend: crate::vcheck_attr::VcheckBackend,
-        /// Which bolero mode the source attribute selected
-        /// (`#[vcheck(mode = "fuzz" | "kani")]`). `None` on the proptest backend.
-        /// Both modes emit identical harness code; carried
-        /// for tooling/gating.
-        bolero_mode: Option<crate::vcheck_attr::VcheckBoleroMode>,
-        /// `true` when the fn reached the engine block solely because it
-        /// contains a stmt-level `#[vcheck] assert(...)` (i.e. it was NOT
-        /// `#[vcheck]`-tagged at the item level). The inline-assert harness
-        /// still uses this target as its enclosing context, but we skip
-        /// emitting the regular `vcheck_<fn>` harness for it.
-        skip_regular_harness: bool,
+        config: TargetConfig,
     },
-    /// A method on an `Exec*` type with at least one of `requires` /
-    /// `ensures`. Carries the impl's Self ident (e.g. `ExecUser`) so the
-    /// harness can call `super::ExecUser::method(&u, ...)`.
     Method {
         self_ty: Ident,
         method: verus_syn::ImplItemFn,
-        miri_skip: bool,
-        /// See `FreeFn::backend`
-        backend: crate::vcheck_attr::VcheckBackend,
-        /// See `FreeFn::bolero_mode`
-        bolero_mode: Option<crate::vcheck_attr::VcheckBoleroMode>,
-        /// See `FreeFn::skip_regular_harness`
-        skip_regular_harness: bool,
+        config: TargetConfig,
     },
 }
 
 impl ContractTarget {
-    pub fn miri_skip(&self) -> bool {
+    pub fn config(&self) -> &TargetConfig {
         match self {
-            ContractTarget::FreeFn { miri_skip, .. } => *miri_skip,
-            ContractTarget::Method { miri_skip, .. } => *miri_skip,
-        }
-    }
-
-    /// The VCHECK backend selected for this target. Defaults to `Proptest`.
-    /// Consumed by the harness emitter to pick the proptest vs bolero harness.
-    pub fn backend(&self) -> crate::vcheck_attr::VcheckBackend {
-        match self {
-            ContractTarget::FreeFn { backend, .. } => *backend,
-            ContractTarget::Method { backend, .. } => *backend,
-        }
-    }
-
-    /// The bolero mode (`fuzz`/`kani`) selected for this target, or `None` on
-    /// the proptest backend. Both modes emit identical harness code; this is
-    /// carried for tooling and future `cfg`-gating.
-    #[allow(dead_code)]
-    pub fn bolero_mode(&self) -> Option<crate::vcheck_attr::VcheckBoleroMode> {
-        match self {
-            ContractTarget::FreeFn { bolero_mode, .. } => *bolero_mode,
-            ContractTarget::Method { bolero_mode, .. } => *bolero_mode,
-        }
-    }
-
-    pub fn skip_regular_harness(&self) -> bool {
-        match self {
-            ContractTarget::FreeFn {
-                skip_regular_harness,
-                ..
-            } => *skip_regular_harness,
-            ContractTarget::Method {
-                skip_regular_harness,
-                ..
-            } => *skip_regular_harness,
+            ContractTarget::FreeFn { config, .. } | ContractTarget::Method { config, .. } => config,
         }
     }
 }
 
-/// Result of classifying the macro's input items.
 pub struct Classified {
-    /// Items the user wrote, passed through verus! verbatim.
     pub passthrough_items: Vec<Item>,
-    /// Items the engine compiles (spec fn / struct / enum / spec-only impl).
     pub engine_items: Vec<Item>,
-    /// Names of spec fns (for the contract rewriter's call-site renaming).
+    /// For the contract rewriter's call-site renaming.
     pub spec_fn_names: HashSet<String>,
-    /// Definitions of user-defined types (for strategy emission).
     pub user_types: Vec<UserType>,
-    /// Set of user-defined type names (faster lookups during type analysis).
     pub user_type_names: HashSet<String>,
-    /// Contract-bearing fns / methods that need a harness.
     pub contract_targets: Vec<ContractTarget>,
-    /// Token bodies of `external_vcheck_provide!` invocations 
     pub external_provide_bodies: Vec<TokenStream2>,
-    /// `runtime fn name -> spec fn name` redirect from
-    /// `#[verifier::when_used_as_spec(spec_X)]` attributes. The contract
-    /// rewriter consults this when emitting `exec_<...>` calls so a runtime
-    /// fn marked as a spec proxy lowers to the right companion.
+    /// Runtime fn name to spec fn name, from `#[verifier::when_used_as_spec]`.
     pub when_used_as_spec_redirect: HashMap<String, String>,
-    /// Functions marked `#[vcheck_cov_mutate]` whose ensures-clause coverage
-    /// is to be assessed via `cargo-mutants`. Each entry records enough
-    /// metadata for the runtime runner to scope mutations to that fn's
-    /// body and run only its harness.
     pub cov_mutate_targets: Vec<CovMutateTarget>,
-    /// Functions marked `#[vcheck_cov_fuzz]` whose implementation branch
-    /// coverage is to be assessed by the coverage-guided runner. Each
-    /// entry carries the body source for the instrumenter plus the
-    /// report options.
     pub cov_fuzz_targets: Vec<CovFuzzTarget>,
-    /// `#[vcheck]`-marked inline asserts found inside the bodies of any
-    /// `#[vcheck]`-able fn. Each target carries enough info for the harness
-    /// emitter to either rewrite the parallel fn (path-form) or build a
-    /// standalone `#[test]` (forall-form).
     pub inline_assert_targets: Vec<InlineAssertContext>,
-    /// Hard classification errors: `#[vcheck]`-marked fns with no contract
-    /// clauses (the silent-no-harness shape). Surfaced by `expand()` as
-    /// compile errors BEFORE any emission — unlike the engine-items
-    /// error embedding, which exec_spec would mangle into a generic
-    /// "unsupported item".
+    /// Surfaced before emission, since exec_spec would mangle them into "unsupported item".
     pub contract_errors: Vec<Error>,
 }
 
-/// Pairing of an `InlineAssertTarget` with the enclosing fn's
-/// `ContractTarget`. The harness emitter needs both: the target tells
-/// it what to test, and the enclosing fn provides the parameter
-/// strategies for the path-form harness.
 #[derive(Clone)]
 pub struct InlineAssertContext {
     pub target: crate::vcheck_assert::InlineAssertTarget,
     pub enclosing: Option<ContractTarget>,
 }
 
-/// Metadata for a `#[vcheck_cov_mutate]` target. Captured at macro time and
-/// flowed through to `expand`'s cov_mutate emission step.
 #[derive(Clone, Debug)]
 pub struct CovMutateTarget {
-    /// Display name (qualified for impl methods, e.g. `Counter::step`).
+    /// Qualified for impl methods, e.g. `Counter::step`.
     pub fn_name: String,
-    /// Bare function ident (matches the source) — used to scope mutant
-    /// fn naming.
     pub fn_ident: String,
-    /// Optional kill-rate threshold (0..=100). When set and the kill rate
-    /// falls below it, the report test panics so `cargo test` fails.
+    /// Kill-rate percent below which the report test panics.
     pub threshold: Option<u8>,
-    /// Optional skip flag. When set, the runner records the target but
-    /// does not run any mutants. Useful for muting one fn temporarily
-    /// without removing the attribute (which would change the per-crate
-    /// target list).
+    /// Record the target but run no mutants.
     pub skip: bool,
-    /// For free fns: cloned `ItemFn`; for impl methods: `(self_ty,
-    /// ImplItemFn)`. The mutator pulls the body from here at expand
-    /// time.
     pub body_source: CovMutateBodySource,
 }
 
-/// Original source from which to enumerate mutation sites and emit
-/// parallel `__vcheck_mutant_*` fns. Shared with `#[vcheck_cov_fuzz]`, whose
-/// instrumenter consumes the same free-fn / method body shapes.
+/// Body source shared by cov_mutate and cov_fuzz.
 #[derive(Clone, Debug)]
 pub enum CovMutateBodySource {
     FreeFn(verus_syn::ItemFn),
@@ -205,42 +120,22 @@ pub enum CovMutateBodySource {
     },
 }
 
-/// Metadata for a `#[vcheck_cov_fuzz]` target. Captured at macro time and
-/// flowed through to `expand`'s cov_fuzz emission step. The structural
-/// twin of [`CovMutateTarget`].
 #[derive(Clone, Debug)]
 pub struct CovFuzzTarget {
-    /// Display name (qualified for impl methods, e.g. `Counter::step`).
+    /// Qualified for impl methods, e.g. `Counter::step`.
     pub fn_name: String,
-    /// Bare function ident (matches the source) — used to scope the
-    /// instrumented twin / marker / hits-static naming.
     pub fn_ident: String,
-    /// Optional branch-coverage threshold (0..=100). When set and the
-    /// reached percentage falls below it, the report test panics so
-    /// `cargo test` fails.
+    /// Branch-coverage percent below which the report test panics.
     pub threshold: Option<u8>,
-    /// Optional skip flag: record the target in the report but do not
-    /// run the search.
+    /// Record the target but run no search.
     pub skip: bool,
-    /// `Some(target path)` when this fn is an `assume_specification`
-    /// wrapper (detected via the `verus_spec_check::assume_spec_target` doc
-    /// sentinel stamped at wrapper synthesis). The implementation behind
-    /// the wrapper lives in an external crate, so the source-level
-    /// instrumenter has nothing to instrument — the emitter skips the
-    /// twin/runner and the report routes the target to external
-    /// (instrumented-side-profile) measurement instead. The path (e.g.
-    /// `u32::checked_add`) is what the profile extractor matches.
+    /// `assume_specification` target path (e.g. `u32::checked_add`); measured externally since there is no local body.
     pub external: Option<String>,
-    /// Original assume-specification type parameters retained by a doc
-    /// sentinel before concrete VCHECK substitution erases wrapper generics.
+    /// Original generic params, recovered from a doc sentinel since substitution erases them.
     pub generic_type_params: Vec<String>,
-    /// Body source for the branch instrumenter (same shape cov_mutate
-    /// feeds the mutator).
     pub body_source: CovMutateBodySource,
 }
 
-/// Extract the spec-fn target from a `#[verifier::when_used_as_spec(spec_X)]`
-/// attribute on a runtime fn. Returns the spec fn name as a String.
 pub fn extract_when_used_as_spec(attrs: &[verus_syn::Attribute]) -> Option<String> {
     for attr in attrs {
         let path = attr.path();
@@ -261,8 +156,7 @@ pub fn extract_when_used_as_spec(attrs: &[verus_syn::Attribute]) -> Option<Strin
     None
 }
 
-/// Lenient match for the `external_vcheck_provide` macro path: bare,
-/// `contrib::`-, or `vstd::contrib::`-qualified.
+/// Accepts bare, `contrib::`, or `vstd::contrib::` paths.
 pub fn macro_path_is_external_provide(path: &verus_syn::Path) -> bool {
     if path.leading_colon.is_some() {
         return false;
@@ -277,14 +171,6 @@ pub fn macro_path_is_external_provide(path: &verus_syn::Path) -> bool {
     )
 }
 
-// ---------------------------------------------------------------------------
-// `#[vcheck_cov_mutate]` attribute detection
-// ---------------------------------------------------------------------------
-
-/// Returns `true` if `attr` is a `#[vcheck_cov_mutate]` (or qualified variant)
-/// marker. The attribute may be bare (`#[vcheck_cov_mutate]`) or carry a
-/// parenthesized config like `#[vcheck_cov_mutate(threshold = 90)]` or
-/// `#[vcheck_cov_mutate(skip)]`.
 pub fn attr_is_vcheck_cov_mutate(attr: &verus_syn::Attribute) -> bool {
     let path = attr.path();
     if path.leading_colon.is_some() {
@@ -298,18 +184,13 @@ pub fn attr_is_vcheck_cov_mutate(attr: &verus_syn::Attribute) -> bool {
     )
 }
 
-/// Parsed options on a `#[vcheck_cov_mutate(...)]` attribute. All fields are
-/// optional. Unparseable args are silently ignored — the report runner is
-/// informational by default and the attribute should never break a build.
+/// Unparseable args are ignored so the attribute never breaks a build.
 #[derive(Clone, Debug, Default)]
 pub struct CovMutateAttrOpts {
     pub threshold: Option<u8>,
     pub skip: bool,
 }
 
-/// Parse `#[vcheck_cov_mutate]` / `#[vcheck_cov_mutate(threshold = 90)]` /
-/// `#[vcheck_cov_mutate(skip)]`. Returns `None` if the attribute is not a
-/// cov_mutate marker. Returns `Some(default)` for the bare form.
 pub fn parse_vcheck_cov_mutate_attr(attr: &verus_syn::Attribute) -> Option<CovMutateAttrOpts> {
     if !attr_is_vcheck_cov_mutate(attr) {
         return None;
@@ -318,7 +199,6 @@ pub fn parse_vcheck_cov_mutate_attr(attr: &verus_syn::Attribute) -> Option<CovMu
     let tokens = match &attr.meta {
         verus_syn::Meta::Path(_) => return Some(opts),
         verus_syn::Meta::List(list) => list.tokens.clone(),
-        // `#[vcheck_cov_mutate = ...]` is not the supported shape; ignore.
         verus_syn::Meta::NameValue(_) => return Some(opts),
     };
     use verus_syn::parse::Parser;
@@ -371,14 +251,6 @@ Supported: `skip`, `threshold = <0..=100>`."
     Some(opts)
 }
 
-// ---------------------------------------------------------------------------
-// `#[vcheck_cov_fuzz]` attribute detection
-// ---------------------------------------------------------------------------
-
-/// Returns `true` if `attr` is a `#[vcheck_cov_fuzz]` (or qualified variant)
-/// marker. The attribute may be bare (`#[vcheck_cov_fuzz]`) or carry a
-/// parenthesized config like `#[vcheck_cov_fuzz(threshold = 90)]` or
-/// `#[vcheck_cov_fuzz(skip)]`.
 pub fn attr_is_vcheck_cov_fuzz(attr: &verus_syn::Attribute) -> bool {
     let path = attr.path();
     if path.leading_colon.is_some() {
@@ -392,16 +264,13 @@ pub fn attr_is_vcheck_cov_fuzz(attr: &verus_syn::Attribute) -> bool {
     )
 }
 
-/// Parsed options on a `#[vcheck_cov_fuzz(...)]` attribute.
 #[derive(Clone, Debug, Default)]
 pub struct CovFuzzAttrOpts {
     pub threshold: Option<u8>,
     pub skip: bool,
 }
 
-/// Parse a cov-fuzz attribute. `None` means this is a different attribute;
-/// malformed cov-fuzz syntax is retained as an error instead of silently
-/// dropping a requested gate.
+/// Malformed syntax is an error rather than silently dropping a requested gate.
 pub fn parse_vcheck_cov_fuzz_attr(
     attr: &verus_syn::Attribute,
 ) -> Option<Result<CovFuzzAttrOpts, Error>> {
@@ -496,9 +365,7 @@ fn cov_fuzz_opts_from_attrs(
     Ok(found)
 }
 
-/// Strip every `#[vcheck_cov_fuzz]` (and qualified variants) attribute from
-/// an item. Called after metadata capture so the post-classify items are
-/// valid Verus syntax.
+/// Run after metadata capture so the items stay valid Verus syntax.
 pub fn strip_cov_fuzz_attr_item(item: &mut Item) {
     if let Some(attrs) = item_attrs_mut(item) {
         attrs.retain(|a| !attr_is_vcheck_cov_fuzz(a));
@@ -509,21 +376,16 @@ pub fn strip_cov_fuzz_attr_impl_fn(f: &mut verus_syn::ImplItemFn) {
     f.attrs.retain(|a| !attr_is_vcheck_cov_fuzz(a));
 }
 
-/// Returns the parsed cov_mutate options for an item, or `None` if the
-/// attribute is absent.
 pub fn item_cov_mutate_opts(item: &Item) -> Option<CovMutateAttrOpts> {
     let attrs = item_attrs(item)?;
     attrs.iter().find_map(parse_vcheck_cov_mutate_attr)
 }
 
-/// Same as `item_cov_mutate_opts` but for an `ImplItemFn`.
 pub fn impl_fn_cov_mutate_opts(f: &verus_syn::ImplItemFn) -> Option<CovMutateAttrOpts> {
     f.attrs.iter().find_map(parse_vcheck_cov_mutate_attr)
 }
 
-/// Strip every `#[vcheck_cov_mutate]` (and qualified variants) attribute from
-/// an item. Called after metadata capture so the post-classify items are
-/// valid Verus syntax.
+/// Run after metadata capture so the items stay valid Verus syntax.
 pub fn strip_cov_mutate_attr_item(item: &mut Item) {
     if let Some(attrs) = item_attrs_mut(item) {
         attrs.retain(|a| !attr_is_vcheck_cov_mutate(a));
@@ -534,10 +396,6 @@ pub fn strip_cov_mutate_attr_impl_fn(f: &mut verus_syn::ImplItemFn) {
     f.attrs.retain(|a| !attr_is_vcheck_cov_mutate(a));
 }
 
-/// Recover an item's mutable attribute list. Mirrors `item_attrs` from the
-/// `vcheck_attr` module but is duplicated here to avoid a cross-module
-/// import; the read-only `item_attrs` is already used elsewhere in this
-/// file via the path shown.
 pub fn item_attrs(item: &Item) -> Option<&Vec<verus_syn::Attribute>> {
     match item {
         Item::Const(i) => Some(&i.attrs),
@@ -587,20 +445,14 @@ pub fn classify(items: Vec<Item>) -> Classified {
     let mut user_types = Vec::new();
     let mut user_type_names = HashSet::new();
     let mut contract_targets: Vec<ContractTarget> = Vec::new();
-    // `#[vcheck]`-marked fns (sentinel present) with NO contract clauses —
-    // a shape that used to silently produce no harness; surfaced as
-    // compile errors at the end of classification.
+    // `#[vcheck]` fns without contracts, which would otherwise silently get no harness
     let mut contract_errors: Vec<Error> = Vec::new();
     let mut external_provide_bodies: Vec<TokenStream2> = Vec::new();
     let mut when_used_as_spec_redirect: HashMap<String, String> = HashMap::new();
     let mut cov_mutate_targets: Vec<CovMutateTarget> = Vec::new();
     let mut cov_fuzz_targets: Vec<CovFuzzTarget> = Vec::new();
 
-    // Pass 0: populate the per-expansion `#[vcheck_view]` / `VcheckConcretize`
-    // registry. A `#[vcheck_view]` uninterp spec fn `view(x: &T) -> nat/int`
-    // registers `view` as a view fn and `T` as an opaque concretizable type,
-    // so `classify_*` treats `T`/`&T` params as `OpaqueConcretize` and the
-    // rewriter lowers `view(x)` to `x.vcheck_realize()`.
+    // Must run first: registers `#[vcheck_view]` views so params classify as `OpaqueConcretize`
     reset_concretize_registry();
     for item in &items {
         if let Item::Fn(f) = item {
@@ -614,8 +466,22 @@ pub fn classify(items: Vec<Item>) -> Classified {
         }
     }
 
-    // First pass: collect when_used_as_spec mappings before classifying so
-    // contract rewrites for any item see the full redirect map.
+    let declared_types: Vec<UserType> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Struct(s) => Some(UserType::Struct(s.clone())),
+            Item::Enum(e) => Some(UserType::Enum(e.clone())),
+            _ => None,
+        })
+        .collect();
+    let declared_type_names: HashSet<String> = declared_types
+        .iter()
+        .map(|ut| ut.name().to_string())
+        .collect();
+    let exec_records = compute_exec_records(&declared_types, &declared_type_names);
+    register_exec_records(&declared_types, &exec_records, &declared_type_names);
+
+    // Collect redirects first so every item's contract rewrite sees the full map
     for item in &items {
         match item {
             Item::Fn(f) => {
@@ -640,72 +506,35 @@ pub fn classify(items: Vec<Item>) -> Classified {
         match &item {
             Item::Fn(item_fn) => match &item_fn.sig.mode {
                 FnMode::Spec(..) => {
-                    // `#[vcheck_view]` uninterp views have no body to compile into
-                    // a companion; the rewriter lowers `view(x)` to
-                    // `x.vcheck_realize()` instead. Keep it out of the engine
-                    // block (it would trip the uninterp diagnostic) and out of
-                    // `spec_fn_names` (so calls route to the view rewrite, not
-                    // an `exec_view` rename).
+                    // No body to compile; the rewriter lowers `view(x)` to `x.vcheck_realize()` instead
                     if item_fn.attrs.iter().any(|a| attr_is_ident(a, "vcheck_view")) {
-                        // Nothing to emit; the original stays in the user's
-                        // (non-test) source for the verifier.
+                    } else if tokens_mention_any(quote! { #item_fn }, &exec_records).is_some() {
+                        register_record_spec_fn(item_fn.sig.ident.to_string());
+                        passthrough_items.push(item.clone());
                     } else {
                         spec_fn_names.insert(item_fn.sig.ident.to_string());
                         engine_items.push(item.clone());
                     }
                 }
-                // `fn` (default) and explicit `exec fn` both denote
-                // executable code. Either is valid as a contract-bearing
-                // target that the harness should sample and run.
                 FnMode::Default | FnMode::Exec(..) => {
                     let has_contract = item_fn.sig.spec.requires.is_some()
                         || item_fn.sig.spec.ensures.is_some()
                         || item_fn.sig.spec.returns.is_some();
                     if has_contract {
-                        // Read `#[vcheck(miri = "skip")]` (if any) before we
-                        // strip the marker, so the harness can carry the
-                        // `#[cfg_attr(miri, ignore)]` translation.
-                        let miri_skip =
-                            crate::vcheck_attr::item_vcheck_miri_mode(&item).should_skip_under_miri();
-                        // Read the selected backend from the same source
-                        // (`#[vcheck(backend = "...")]`, recovered via the doc
-                        // sentinel after the marker strip).
-                        let backend = crate::vcheck_attr::item_vcheck_backend(&item);
-                        // Bolero mode (`fuzz`/`kani`), recovered from the same
-                        // sentinel. `None` on the proptest backend.
-                        let bolero_mode = crate::vcheck_attr::item_vcheck_bolero_mode(&item);
-                        // Inline-assert-only fold: the inline-assert
-                        // harness needs this target as its enclosing
-                        // context, but we suppress the regular
-                        // `vcheck_<fn>` harness emitted for it.
-                        let skip_regular_harness =
-                            crate::vcheck_attr::attrs_have_skip_regular_harness_sentinel(
-                                &item_fn.attrs,
-                            );
                         contract_targets.push(ContractTarget::FreeFn {
                             item_fn: item_fn.clone(),
-                            miri_skip,
-                            backend,
-                            bolero_mode,
-                            skip_regular_harness,
+                            config: TargetConfig::from_attrs(&item_fn.attrs),
                         });
                     } else if item_fn_has_harness_sentinel(item_fn)
                         && !crate::vcheck_attr::attrs_have_skip_regular_harness_sentinel(
                             &item_fn.attrs,
                         )
                     {
-                        // Explicitly `#[vcheck]`-marked, but no contract to
-                        // test: hard error instead of silently emitting
-                        // no harness (see `no_contract_error`).
                         contract_errors.push(no_contract_error(
                             &item_fn.sig.ident,
                             &item_fn.sig.ident.to_string(),
                         ));
                     }
-                    // Capture #[vcheck_cov_mutate] metadata before moving the
-                    // item into passthrough_items. We snapshot the fn ident
-                    // and opts now so we can stop borrowing `item` before
-                    // the move below.
                     let cov_meta = item_cov_mutate_opts(&item).map(|opts| {
                         let fn_ident = item_fn.sig.ident.to_string();
                         CovMutateTarget {
@@ -716,17 +545,11 @@ pub fn classify(items: Vec<Item>) -> Classified {
                             body_source: CovMutateBodySource::FreeFn(item_fn.clone()),
                         }
                     });
-                    // Same capture-then-strip dance for #[vcheck_cov_fuzz].
-                    // Parse errors are retained as compile errors, and the
-                    // attribute is stripped on every path so downstream Verus
-                    // parsing never sees an unknown attribute.
+                    // Strip on every path so Verus never sees an unknown attribute
                     let cov_fuzz_meta = match item_cov_fuzz_opts(&item) {
                         Ok(Some(opts)) => {
                             let fn_ident = item_fn.sig.ident.to_string();
-                            // An assume_specification wrapper carries the
-                            // target-path sentinel; its body is a trusted
-                            // call into external code, so the target is
-                            // routed to external measurement.
+                            // assume_specification wrappers call external code, so measure externally
                             let external = crate::vcheck_attr::assume_spec_target_from_doc_sentinel(
                                 &item_fn.attrs,
                             );
@@ -756,8 +579,6 @@ pub fn classify(items: Vec<Item>) -> Classified {
                     let mut item = item;
                     if let Some(target) = cov_meta {
                         cov_mutate_targets.push(target);
-                        // Strip the attr so Verus doesn't see an unknown
-                        // attribute downstream.
                         strip_cov_mutate_attr_item(&mut item);
                     }
                     if let Some(target) = cov_fuzz_meta {
@@ -773,24 +594,25 @@ pub fn classify(items: Vec<Item>) -> Classified {
             Item::Struct(item_struct) => {
                 user_type_names.insert(item_struct.ident.to_string());
                 user_types.push(UserType::Struct(item_struct.clone()));
-                engine_items.push(item);
+                if exec_records.contains(&item_struct.ident.to_string()) {
+                    passthrough_items.push(item);
+                } else {
+                    engine_items.push(item);
+                }
             }
             Item::Enum(item_enum) => {
                 user_type_names.insert(item_enum.ident.to_string());
                 user_types.push(UserType::Enum(item_enum.clone()));
-                engine_items.push(item);
+                if exec_records.contains(&item_enum.ident.to_string()) {
+                    passthrough_items.push(item);
+                } else {
+                    engine_items.push(item);
+                }
             }
             Item::Impl(item_impl) => {
-                // Three cases:
-                //   1. All spec methods -> route the whole impl to the engine.
-                //   2. All exec methods -> passthrough; harvest contracts.
-                //   3. Mixed -> split into two impl blocks.
+                // All spec: engine. All exec: passthrough. Mixed: split.
                 let self_ty_ident = impl_self_ty_ident(item_impl);
-                // If the impl block has any sentinel-marked method, only
-                // sentinel-bearing methods become harness targets. Without
-                // the sentinel (e.g. `#[vcheck]` was on the type, not on
-                // individual methods), every contract-bearing exec method
-                // is a target — preserves prior behavior.
+                // With any sentinel-marked method, only those methods become targets
                 let impl_has_sentinel = impl_has_harness_sentinel(item_impl);
                 let mut spec_methods: Vec<verus_syn::ImplItem> = Vec::new();
                 let mut exec_methods: Vec<verus_syn::ImplItem> = Vec::new();
@@ -832,9 +654,6 @@ pub fn classify(items: Vec<Item>) -> Classified {
                                                 fn_ident: fn_ident_s.clone(),
                                                 threshold: opts.threshold,
                                                 skip: opts.skip,
-                                                // assume_spec wrappers are
-                                                // always free fns; methods
-                                                // are never external.
                                                 external: None,
                                                 generic_type_params: Vec::new(),
                                                 body_source: CovMutateBodySource::Method {
@@ -847,9 +666,7 @@ pub fn classify(items: Vec<Item>) -> Classified {
                                     Ok(None) => {}
                                     Err(error) => contract_errors.push(error),
                                 }
-                                // Strip even after a parse error so the
-                                // accumulated diagnostic, rather than an
-                                // unrelated unknown-attribute error, wins.
+                                // Strip even on parse error so the real diagnostic wins
                                 strip_cov_fuzz_attr_impl_fn(&mut method_clone);
                                 exec_methods.push(verus_syn::ImplItem::Fn(method_clone.clone()));
                                 let has_contract = impl_fn.sig.spec.requires.is_some()
@@ -862,42 +679,20 @@ pub fn classify(items: Vec<Item>) -> Classified {
                                 };
                                 if has_contract && is_harness_target {
                                     if let Some(self_ty) = self_ty_ident.clone() {
-                                        let miri_skip =
-                                            crate::vcheck_attr::impl_fn_vcheck_miri_mode(impl_fn)
-                                                .should_skip_under_miri();
-                                        let backend = crate::vcheck_attr::impl_fn_vcheck_backend(impl_fn);
-                                        let bolero_mode =
-                                            crate::vcheck_attr::impl_fn_vcheck_bolero_mode(impl_fn);
-                                        // See FreeFn equivalent above for
-                                        // skip_regular_harness rationale.
-                                        let skip_regular_harness =
-                                            crate::vcheck_attr::attrs_have_skip_regular_harness_sentinel(
-                                                &impl_fn.attrs,
-                                            );
                                         contract_targets.push(ContractTarget::Method {
                                             self_ty,
                                             method: method_clone,
-                                            miri_skip,
-                                            backend,
-                                            bolero_mode,
-                                            skip_regular_harness,
+                                            config: TargetConfig::from_attrs(&impl_fn.attrs),
                                         });
                                     }
-                                    // If we can't resolve Self type, the
-                                    // method still goes into passthrough but
-                                    // isn't harnessed (we lack a strategy).
+                                    // Unresolvable Self type: passthrough but no harness (no strategy)
                                 } else if !has_contract
                                     && impl_fn_has_harness_sentinel(impl_fn)
                                     && !crate::vcheck_attr::attrs_have_skip_regular_harness_sentinel(
                                         &impl_fn.attrs,
                                     )
                                 {
-                                    // Explicitly `#[vcheck]`-marked method with
-                                    // no contract: same hard error as the
-                                    // free-fn shape. Scoped to the method's
-                                    // OWN sentinel (not the whole-impl
-                                    // fallback) so unmarked helper methods
-                                    // in a folded impl stay exempt.
+                                    // Only the method's own sentinel counts, so unmarked helpers in a folded impl stay exempt
                                     let display = match &self_ty_ident {
                                         Some(t) => {
                                             format!("{}::{}", t, impl_fn.sig.ident)
@@ -921,21 +716,32 @@ pub fn classify(items: Vec<Item>) -> Classified {
                     new_impl
                 };
 
+                if !spec_methods.is_empty() {
+                    let self_ty = &item_impl.self_ty;
+                    let self_is_record =
+                        tokens_mention_any(quote! { #self_ty }, &exec_records).is_some();
+                    let (record_specs, kept): (Vec<_>, Vec<_>) =
+                        spec_methods.drain(..).partition(|ii| {
+                            self_is_record || tokens_mention_any(quote! { #ii }, &exec_records).is_some()
+                        });
+                    spec_methods = kept;
+                    for ii in &record_specs {
+                        if let verus_syn::ImplItem::Fn(f) = ii {
+                            register_record_spec_fn(f.sig.ident.to_string());
+                        }
+                    }
+                    other_items.extend(record_specs);
+                }
+
                 if !spec_methods.is_empty() && exec_methods.is_empty() && other_items.is_empty() {
-                    // Pure spec impl -> engine.
                     engine_items.push(item);
                 } else if spec_methods.is_empty() {
-                    // Pure exec (no spec methods): build the impl from
-                    // `exec_methods + other_items` rather than the original
-                    // `item` so per-method modifications (e.g. stripping
-                    // `#[vcheck_cov_mutate]` after metadata capture) are
-                    // preserved.
+                    // Rebuild from exec_methods so per-method attr stripping is preserved
                     let mut all = exec_methods;
                     all.extend(other_items);
                     let exec_only = make_impl_with(all);
                     passthrough_items.push(Item::Impl(exec_only));
                 } else {
-                    // Mixed: split.
                     let spec_only = make_impl_with(spec_methods);
                     let mut others = exec_methods;
                     others.extend(other_items);
@@ -945,18 +751,13 @@ pub fn classify(items: Vec<Item>) -> Classified {
                 }
             }
             _ => {
-                // external_vcheck_provide! { ... }: register the provided names
-                // as spec fns (so contract calls `f(..)` rename to
-                // `exec_f(..)`) and stash the body for companion emission. The
-                // macro item itself does not pass through to verus!.
+                // Provided names act as spec fns; the macro item itself is not passed through
                 if let Item::Macro(m) = &item {
                     if macro_path_is_external_provide(&m.mac.path) {
                         for n in crate::external_vcheck_provide::provided_names(m.mac.tokens.clone()) {
                             spec_fn_names.insert(n);
                         }
-                        // int/nat-returning twins: register so the contract
-                        // rewriter routes their call results through the
-                        // SpecInt domain (casts, comparisons).
+                        // Route int/nat results through the SpecInt domain
                         for n in
                             crate::external_vcheck_provide::int_returning_names(m.mac.tokens.clone())
                         {
@@ -971,12 +772,6 @@ pub fn classify(items: Vec<Item>) -> Classified {
         }
     }
 
-    // After all items are classified, walk the passthrough items'
-    // bodies looking for `#[vcheck]`-marked inline asserts. The walker
-    // both collects targets and strips the `#[vcheck]` attribute (so the
-    // verifier doesn't choke on an unknown attribute when the items
-    // are re-emitted). Errors here are accumulated into the result
-    // `Classified` and surfaced by the caller as compile errors.
     let mut inline_assert_targets: Vec<InlineAssertContext> = Vec::new();
     let mut inline_assert_errors: Vec<Error> = Vec::new();
     discover_inline_asserts_in_items(
@@ -986,23 +781,9 @@ pub fn classify(items: Vec<Item>) -> Classified {
         &mut inline_assert_errors,
     );
 
-    // The `contract_targets` clones above were taken before the
-    // discovery pass stripped `#[vcheck]` from the asserts in
-    // `passthrough_items`. Rebuild the matching entries from the now-
-    // stripped `passthrough_items` so the checker fn we emit later
-    // doesn't re-introduce the marker. (The checker fn is built by
-    // re-emitting the enclosing fn's body via `emit_mutant_fn_*`, so a
-    // stale `#[vcheck]` on the assert would leak through and the
-    // verifier would reject it.)
+    // Targets were cloned before `#[vcheck]` was stripped; a stale marker would reach the verifier
     refresh_contract_targets_from_items(&passthrough_items, &mut contract_targets);
 
-    // We surface inline-assert errors by attaching them to the first
-    // affected target's span. They cause the macro to emit
-    // compile_error! at the harness emission step. Currently the
-    // simpler approach is to package them into the `passthrough_items`
-    // unchanged — they show up at expand time. For now, drop a
-    // compile_error per error into the engine_items so the user sees
-    // it as a build failure with the right span.
     for err in &inline_assert_errors {
         let ts = err.to_compile_error();
         engine_items.push(verus_syn::Item::Verbatim(ts));
@@ -1024,23 +805,7 @@ pub fn classify(items: Vec<Item>) -> Classified {
     }
 }
 
-/// Walk every fn body in `items` looking for `#[vcheck]`-marked inline
-/// asserts. For each one found:
-///
-///  - Strip the `#[vcheck]` attribute (in place) so the verifier doesn't
-///    see an unknown attribute when the item is later re-emitted.
-///  - Look up the enclosing fn's `ContractTarget` clone (free fn or
-///    impl method) by ident match. Path-form asserts need the
-///    enclosing fn's signature for harness sampling; forall-form
-///    don't (they sample the binders directly), but we still record
-///    a match so the user can mix the two forms in one fn.
-///  - Push an `InlineAssertContext` into `out_targets`.
-///  - Push any discovery error into `out_errors`.
-///
-/// We walk the same item set that gets re-emitted to the verifier, so
-/// the `#[vcheck]` strip is the only side effect on `items`. The
-/// discovery is purely structural — no spec->exec lowering happens at
-/// this stage.
+/// Collects `#[vcheck]` inline asserts and strips the marker in place (its only side effect on `items`).
 pub fn discover_inline_asserts_in_items(
     items: &mut [Item],
     contract_targets: &[ContractTarget],
@@ -1111,16 +876,7 @@ pub fn discover_inline_asserts_in_items(
     }
 }
 
-/// Walk `passthrough_items` and replace each `ContractTarget` body
-/// with the corresponding (now-stripped) item's body. This keeps the
-/// `contract_targets` clones in sync with the post-discovery state of
-/// the passthrough items, so that re-emitting bodies via
-/// `emit_mutant_fn_*` doesn't re-introduce the `#[vcheck]` markers we
-/// just stripped.
-///
-/// We match by ident (free fn) or by `(self_ty, method_ident)` pair
-/// (impl method). When no match is found we leave the target alone —
-/// it's a stale clone but there's no enclosing item to refresh from.
+/// Syncs target bodies with stripped items so re-emission doesn't restore `#[vcheck]` markers.
 pub fn refresh_contract_targets_from_items(items: &[Item], targets: &mut Vec<ContractTarget>) {
     for target in targets.iter_mut() {
         match target {
@@ -1173,10 +929,6 @@ pub fn impl_self_ty_ident(item_impl: &ItemImpl) -> Option<Ident> {
     None
 }
 
-/// Free-fn counterpart of [`impl_fn_has_harness_sentinel`]: true if the
-/// fn carries the harness sentinel the `vcheck_attr` pass leaves behind on
-/// originally-`#[vcheck]`-marked FREE fns (see
-/// `vcheck_attr::convert_vcheck_to_sentinel_item`).
 pub fn item_fn_has_harness_sentinel(f: &verus_syn::ItemFn) -> bool {
     for attr in &f.attrs {
         if let verus_syn::Meta::NameValue(nv) = &attr.meta {
@@ -1195,12 +947,7 @@ pub fn item_fn_has_harness_sentinel(f: &verus_syn::ItemFn) -> bool {
     false
 }
 
-/// The compile error for a `#[vcheck]`-marked fn with no contract clauses.
-/// Before this check existed, such a fn silently produced NO harness —
-/// commenting out a contract during spec ablation left `#[vcheck]` (and any
-/// coverage-report threshold implying a tested contract) in place while
-/// the fn dropped out of the pipeline entirely: a green run that tested
-/// nothing. Fail loudly instead.
+/// Without this, a contract-less `#[vcheck]` fn silently tests nothing.
 fn no_contract_error(fn_name: &dyn quote::ToTokens, display: &str) -> Error {
     Error::new_spanned(
         fn_name,
@@ -1214,9 +961,6 @@ fn no_contract_error(fn_name: &dyn quote::ToTokens, display: &str) -> Error {
     )
 }
 
-/// True if the impl-fn carries the harness sentinel doc-attribute that the
-/// `vcheck_attr` strip pass leaves behind on originally-marked methods. See
-/// `vcheck_attr::VERUS_SPEC_CHECK_HARNESS_SENTINEL`.
 pub fn impl_fn_has_harness_sentinel(f: &verus_syn::ImplItemFn) -> bool {
     for attr in &f.attrs {
         let path = attr.path();
@@ -1239,7 +983,6 @@ pub fn impl_fn_has_harness_sentinel(f: &verus_syn::ImplItemFn) -> bool {
     false
 }
 
-/// True if any method in the impl block carries the harness sentinel.
 pub fn impl_has_harness_sentinel(item_impl: &ItemImpl) -> bool {
     item_impl.items.iter().any(|ii| match ii {
         verus_syn::ImplItem::Fn(f) => impl_fn_has_harness_sentinel(f),

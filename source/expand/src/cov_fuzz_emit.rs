@@ -1,10 +1,6 @@
 use super::*;
 
-/// Stable macro-time selector for rescue side builds. It deliberately uses
-/// only syntax available to the proc macro (the external path, wrapper name,
-/// generic spellings, and expansion-local ordinal); `module_path!()` is not
-/// available until the generated crate is compiled. A collision merely puts
-/// two targets in one rescue shard—it cannot misattribute profile identity.
+/// Uses only macro-time syntax (`module_path!()` is unavailable); a collision just shares a rescue shard.
 fn covext_compile_selector(target: &CovFuzzTarget, target_index: usize) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut feed = |text: &str| {
@@ -24,47 +20,14 @@ fn covext_compile_selector(target: &CovFuzzTarget, target_index: usize) -> Strin
     format!("{hash:016x}")
 }
 
-/// Build the cov_fuzz test-module contents for a `Classified` with
-/// non-empty `cov_fuzz_targets`. Returns an empty token stream when no
-/// targets are present. Emits, for each non-skipped target:
-///
-///  - A per-fn hit-bit static `__VCHECK_COVF_HITS_<fn>: [AtomicBool; N]`
-///    (one slot per branch arm the instrumenter found) plus its marker
-///    fn `__vcheck_covmark_<fn>(i)` that the instrumented body calls at
-///    each arm entry.
-///  - An *instrumented twin* `__vcheck_covfuzz_fn_<fn>` — same signature
-///    as the original (contract attrs stripped, methods lowered to a
-///    free fn with a `self_value` positional param, reusing the
-///    cov_mutate twin emitters), body instrumented by
-///    `verus_spec_check_instrument::instrument_branches`.
-///  - A runner `__vcheck_covfuzz_run_<fn>` produced by
-///    [`emit_harness_with_flavor`] in [`HarnessFlavor::CovFuzzRunner`]
-///    mode: an in-process coverage-guided search that decodes byte
-///    buffers through the bolero generator stack, filters through
-///    `requires` (with per-clause guidance bits), and calls the twin.
-///  - One `VcheckCovFuzzBranch` slice + `VcheckCovFuzzTarget` entry.
-///
-/// plus a single aggregating `#[test] fn __vcheck_cov_fuzz_report()` that
-/// calls `run_cov_fuzz_report` with the targets. Everything runs in
-/// process under plain `cargo test` — no external tooling — mirroring
-/// the `#[vcheck_cov_mutate]` architecture.
-///
-/// Note: the runner decodes inputs through `::verus_spec_check::
-/// bolero_generator`, so a crate using `#[vcheck_cov_fuzz]` needs the
-/// umbrella's `bolero` feature (on by default; a `default-features =
-/// false` opt-out build will fail to resolve the path).
+/// Emits per-target hit statics, instrumented twins, and runners, plus one `__vcheck_cov_fuzz_report` test.
+/// Requires the umbrella's `bolero` feature, since runners decode through `bolero_generator`.
 pub fn emit_cov_fuzz_block(classified: &Classified) -> Result<TokenStream2, Error> {
     if classified.cov_fuzz_targets.is_empty() {
         return Ok(quote! {});
     }
 
-    /// Per-fn cap on instrumented branch arms. Keeps compile time and
-    /// hit-array size bounded; the instrumenter stops allocating sites
-    /// past the cap. The emitted `branch_cap_hit` bit marks the result
-    /// incomplete, and a capped target cannot satisfy a threshold.
-    ///
-    /// Generated symbols include this expansion's target ordinal, so a free
-    /// function and method with the same bare name remain independent.
+    /// Bounds compile time and hit-array size; a capped target cannot satisfy a threshold.
     const PER_FN_MAX_BRANCHES: usize = 128;
 
     let mut decls: Vec<TokenStream2> = Vec::new();
@@ -84,17 +47,7 @@ pub fn emit_cov_fuzz_block(classified: &Classified) -> Result<TokenStream2, Erro
         let runner_ident: Ident = format_ident!("__vcheck_covfuzz_run_{}", symbol);
         let mut unlowerable_ensures: Vec<(usize, &'static str)> = Vec::new();
 
-        // Skipped targets still appear in the report; we emit an empty
-        // hit array and a stub runner (never called — the report checks
-        // `skip` first) so the target struct is complete. External
-        // (assume_specification) targets get the same stub run
-        // machinery — their implementation lives outside this crate, so
-        // there is nothing for the source-level instrumenter to
-        // instrument — but non-skipped external targets additionally
-        // get an engagement RECORDER + replay test pair (see the
-        // CovExtRecorder flavor): the report runs the recorder in the
-        // outer process and the instrumented side build replays the
-        // recorded spec-engaged genomes.
+        // Skipped and external targets get stub runners; external ones are recorded here and replayed in the instrumented side build.
         if target.skip || target.external.is_some() {
             let recorder_ident: Ident = format_ident!("__vcheck_covext_record_{}", symbol);
             decls.push(quote! {
@@ -107,18 +60,13 @@ pub fn emit_cov_fuzz_block(classified: &Classified) -> Result<TokenStream2, Erro
                 }
             });
             if target.external.is_some() && !target.skip {
-                // Real recorder + replay pair via the harness emitter
-                // (external targets are always free-fn assume wrappers).
                 let CovMutateBodySource::FreeFn(item_fn) = &target.body_source else {
                     unreachable!("external cov_fuzz targets are always free fns");
                 };
                 let replay_ident: Ident = format_ident!("__vcheck_covext_replay_{}", symbol);
                 let contract_target = ContractTarget::FreeFn {
                     item_fn: item_fn.clone(),
-                    miri_skip: false,
-                    backend: crate::vcheck_attr::VcheckBackend::Proptest,
-                    bolero_mode: None,
-                    skip_regular_harness: false,
+                    config: TargetConfig::default(),
                 };
                 let mut counter = 0u64;
                 let recorder = emit_harness_with_flavor(
@@ -140,8 +88,7 @@ pub fn emit_cov_fuzz_block(classified: &Classified) -> Result<TokenStream2, Erro
                 }
                 decls.push(recorder.harness_tokens);
             } else {
-                // Skipped (or skipped-external) targets: stub recorder,
-                // never called (the orchestrator filters on `skip`).
+                // Never called: the orchestrator filters on `skip`.
                 decls.push(quote! {
                     #[allow(non_snake_case, dead_code)]
                     pub(super) fn #recorder_ident() -> ::verus_spec_check::cov_fuzz::CovExtRecording {
@@ -172,7 +119,6 @@ pub fn emit_cov_fuzz_block(classified: &Classified) -> Result<TokenStream2, Erro
             continue;
         }
 
-        // Enumerate branch arms and build the instrumented body.
         let body = match &target.body_source {
             CovMutateBodySource::FreeFn(item_fn) => item_fn.block.as_ref().clone(),
             CovMutateBodySource::Method { method, .. } => method.block.clone(),
@@ -182,12 +128,7 @@ pub fn emit_cov_fuzz_block(classified: &Classified) -> Result<TokenStream2, Erro
             crate::vcheck_instrument::instrument_branches(&body, &marker_ident, PER_FN_MAX_BRANCHES);
         let n_sites = sites.len();
 
-        // Hit/covered/scratch statics + marker fn. Const-item repetition
-        // keeps the array inits valid for non-Copy AtomicBool on stable.
-        // The marker writes the cumulative `reached` bit AND the
-        // per-execution scratch bit; the runner merges scratch into
-        // `covered` only when the execution turns out to be
-        // spec-engaged (see the CovFuzzRunner flavor docs).
+        // Const-item repetition since AtomicBool is not Copy; scratch merges into `covered` only for spec-engaged runs.
         decls.push(quote! {
             static #hits_ident: [::core::sync::atomic::AtomicBool; #n_sites] =
                 [__VCHECK_COVF_FALSE_INIT; #n_sites];
@@ -208,10 +149,6 @@ pub fn emit_cov_fuzz_block(classified: &Classified) -> Result<TokenStream2, Erro
             }
         });
 
-        // Instrumented twin: same emitters the mutant fns use (sig with
-        // Verus annotations stripped; methods lowered to a free fn with
-        // `self_value`), just with the instrumented body instead of a
-        // mutated one.
         let twin_ident: Ident = format_ident!("__vcheck_covfuzz_fn_{}", symbol);
         let twin_ts = match &target.body_source {
             CovMutateBodySource::FreeFn(item_fn) => {
@@ -223,26 +160,16 @@ pub fn emit_cov_fuzz_block(classified: &Classified) -> Result<TokenStream2, Erro
         };
         decls.push(twin_ts);
 
-        // Runner via the harness emitter (contract target is the
-        // ORIGINAL fn so the requires clauses and generator shapes are
-        // correct; the call routes through the twin). Backend fields
-        // are defaulted the same way cov_mutate's runner defaults them
-        // — the CovFuzzRunner flavor picks its own input machinery.
+        // Contract target is the original fn so requires and generator shapes are correct.
         let contract_target = match &target.body_source {
             CovMutateBodySource::FreeFn(item_fn) => ContractTarget::FreeFn {
                 item_fn: item_fn.clone(),
-                miri_skip: false,
-                backend: crate::vcheck_attr::VcheckBackend::Proptest,
-                bolero_mode: None,
-                skip_regular_harness: false,
+                config: TargetConfig::default(),
             },
             CovMutateBodySource::Method { self_ty, method } => ContractTarget::Method {
                 self_ty: self_ty.clone(),
                 method: method.clone(),
-                miri_skip: false,
-                backend: crate::vcheck_attr::VcheckBackend::Proptest,
-                bolero_mode: None,
-                skip_regular_harness: false,
+                config: TargetConfig::default(),
             },
         };
         let mut counter = 0u64;
@@ -261,15 +188,12 @@ pub fn emit_cov_fuzz_block(classified: &Classified) -> Result<TokenStream2, Erro
                 scratch_static: scratch_ident.clone(),
             },
         )?;
-        // Synthetic spec fns from quantified clauses land in the harness
-        // module alongside the runner (same convention as cov_mutate).
         unlowerable_ensures = runner.unlowerable_ensures.clone();
         for synth in runner.synthetic_spec_fns {
             decls.push(synth);
         }
         decls.push(runner.harness_tokens);
 
-        // Branch metadata for the report.
         let branch_consts: Vec<TokenStream2> = sites
             .iter()
             .map(|s| {
@@ -285,8 +209,7 @@ pub fn emit_cov_fuzz_block(classified: &Classified) -> Result<TokenStream2, Erro
                 }
             })
             .collect();
-        // Non-external targets never consult the recorder; a stub
-        // keeps the decl uniform.
+        // Stub keeps the decl uniform.
         let recorder_ident: Ident = format_ident!("__vcheck_covext_record_{}", symbol);
         decls.push(quote! {
             #[allow(non_snake_case, dead_code)]
@@ -313,27 +236,19 @@ pub fn emit_cov_fuzz_block(classified: &Classified) -> Result<TokenStream2, Erro
 
     let n = target_decls.len();
     Ok(quote! {
-        // Shared zero-initializer for the hit-bit statics (const-item
-        // repetition — `AtomicBool` isn't Copy).
         #[allow(clippy::declare_interior_mutable_const, dead_code)]
         const __VCHECK_COVF_FALSE_INIT: ::core::sync::atomic::AtomicBool =
             ::core::sync::atomic::AtomicBool::new(false);
 
-        // Hit statics, marker fns, instrumented twins, runners.
         #(#decls)*
 
-        // Per-fn target metadata. A `static` (not `const`) because the
-        // entries reference the hit-bit statics.
+        // `static` since entries reference the hit-bit statics.
         static __VCHECK_COV_FUZZ_TARGETS:
             [::verus_spec_check::cov_fuzz::VcheckCovFuzzTarget; #n] = [
             #(#target_decls),*
         ];
 
-        // Link-time registration for the whole-binary campaign audit
-        // (`VERUS_SPEC_CHECK_COV_CAMPAIGN=1`): every expansion contributes its
-        // target table to the runtime's distributed slice so ONE report
-        // pass can walk all of them. `#[linkme(crate = ...)]` points the
-        // attribute macro at the re-exported linkme.
+        // Registers this table for the whole-binary campaign audit (`VERUS_SPEC_CHECK_COV_CAMPAIGN=1`).
         #[::verus_spec_check::cov_fuzz::linkme::distributed_slice(
             ::verus_spec_check::cov_fuzz::VCHECK_COV_FUZZ_REGISTRY
         )]
@@ -346,14 +261,7 @@ pub fn emit_cov_fuzz_block(classified: &Classified) -> Result<TokenStream2, Erro
                 targets: &__VCHECK_COV_FUZZ_TARGETS,
             };
 
-        // The report test runs as part of `cargo test`: it drives each
-        // non-skipped target's coverage-guided search in process, reads
-        // back the hit bits, prints the branch-coverage report, and
-        // panics if any configured threshold is violated.
-        //
-        // Skipped under Miri: thousands of interpreted executions per
-        // target make `cargo miri test` unusable; run the coverage
-        // report under regular cargo test.
+        // Skipped under Miri: interpreted executions make it unusably slow.
         #[test]
         #[cfg_attr(miri, ignore)]
         #[allow(non_snake_case)]
@@ -366,7 +274,6 @@ pub fn emit_cov_fuzz_block(classified: &Classified) -> Result<TokenStream2, Erro
     })
 }
 
-/// Build a `VcheckCovFuzzTarget { ... }` literal.
 fn emit_cov_fuzz_target_decl(
     target: &CovFuzzTarget,
     target_id: &TokenStream2,
@@ -391,9 +298,6 @@ fn emit_cov_fuzz_target_decl(
     };
     let skip = target.skip;
     let generic_type_params = &target.generic_type_params;
-    // External (assume_specification) targets carry the wrapped path,
-    // its original type parameters, and the engagement recorder the report
-    // runs in the outer process.
     let external_expr: TokenStream2 = match &target.external {
         Some(path) => {
             quote! {

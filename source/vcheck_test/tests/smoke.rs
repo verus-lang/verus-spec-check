@@ -126,10 +126,6 @@ test_vcheck_one_file! {
     } => HarnessOutcome::Pass { harnesses: 1 }
 }
 
-// Exercises the FailsHarness outcome (the machinery that replaces the
-// EXPECTED_FAIL list in run_examples.sh). Same spec shapes as
-// `primitives_and_vec`, but the impl drops `b` entirely, violating the
-// length ensures.
 test_vcheck_one_file! {
     #[test] broken_append_is_caught vcheck_code! {
         verus_spec_check_unverified! {
@@ -166,7 +162,6 @@ test_vcheck_one_file! {
     } => HarnessOutcome::FailsHarness
 }
 
-// Verify sweep coverage.
 test_verify_one_file! {
     #[test] verify_first vcheck_code! {
         verus_spec_check_verified! {

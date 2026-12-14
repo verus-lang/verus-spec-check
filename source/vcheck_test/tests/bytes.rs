@@ -1,7 +1,6 @@
 mod common;
 use common::*;
 
-// Shared snippet: harness gate + verify gate at the bottom of this file.
 fn u16_snippet() -> String {
     vcheck_code! {
         #[vcheck_provide]

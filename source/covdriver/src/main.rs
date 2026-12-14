@@ -1,83 +1,5 @@
-//! `verus-spec-check-covdriver`: a `RUSTC_WRAPPER` that behaves exactly like
-//! rustc while additionally emitting a MIR BRANCH MANIFEST for the
-//! crates it compiles.
-//!
-//! ## Why this exists
-//!
-//! External `#[vcheck_cov_fuzz]` targets (`assume_specification` wrappers
-//! over std/core/dependency functions) are currently identified by
-//! matching demangled function names in `llvm-cov` output — evidence
-//! reconstructed AFTER codegen, where inlining routinely erases the
-//! function record entirely (`Option::is_some`, `Vec::push`, primitive
-//! `Clone::clone` all vanished in the vstd audit). This driver reads
-//! the same functions BEFORE codegen, where they still exist:
-//!
-//! - resolves each function by compiler def-path (survives inlining,
-//!   generics, and monomorphization by construction);
-//! - enumerates its MIR branch terminators (`SwitchInt`) into a stable
-//!   arm inventory with source spans;
-//! - classifies zero-terminator bodies as BRANCHLESS — the class of
-//!   false "unavailable" strict failures (`<i8 as Clone>::clone`,
-//!   `Vec::new`, `default`) that have nothing to measure.
-//!
-//! The manifest is consumed by `verus_spec_check_runtime::cov_fuzz_ext` to
-//! classify targets; measurement itself still comes from the
-//! instrumented side profiles.
-//!
-//! ## Protocol
-//!
-//! Invoked by cargo as `RUSTC_WRAPPER`: `covdriver <real-rustc> <args...>`.
-//! It drops the real-rustc argument and runs `rustc_driver` in process
-//! (the driver IS this toolchain's rustc). Plain behavior is exactly
-//! rustc's; the manifest callback only does work when both env knobs
-//! are present:
-//!
-//! - `VERUS_SPEC_CHECK_COVDRIVER_OUT`      — directory manifest fragments are
-//!   written into (one JSON file per analyzed crate);
-//! - `VERUS_SPEC_CHECK_COVDRIVER_NEEDLES`  — file listing final-path-segment
-//!   needles (one per line, e.g. `push`, `checked_add`); only defs whose
-//!   def-path ends in a needle are inventoried, keeping fragments small.
-//!   Precise target matching happens in the consumer.
-//! - `VERUS_SPEC_CHECK_COVDRIVER_SYSROOT`  — appended as `--sysroot` when the
-//!   invocation has none (this binary does not live in the toolchain,
-//!   so rustc's own sysroot inference would fail).
-//!
-//! Proc-macro crates and build scripts are skipped (their MIR is host
-//! plumbing, never a measured target).
-//!
-//! ## Arm inventory semantics
-//!
-//! Arms are enumerated from `optimized_mir` — the same MIR codegen
-//! consumes — so the denominator is "branch arms in the artifact", not
-//! "branch-looking syntax in the source". A body whose branches were
-//! optimized away IS branchless for coverage purposes: there is nothing
-//! left to reach. Each `SwitchInt` contributes `all_targets().len()`
-//! arms (the `otherwise` edge included).
-//!
-//! ## No-MIR-inline mode (`VERUS_SPEC_CHECK_COVDRIVER_NO_MIR_INLINE=1`)
-//!
-//! The instrumented side builds lose llvm-cov function records to MIR
-//! inlining: a matched std function inlined at every call site is never
-//! codegened standalone, so `-C instrument-coverage` has no record to
-//! attribute its execution to — the root cause of every
-//! "no coverage records matched" strict failure on branchy targets.
-//! In this mode the driver appends `-Z inline-mir=no` to every
-//! compilation EXCEPT `compiler_builtins`, so each caller crate
-//! codegens its own instance of the callee with its own coverage
-//! mapping (side builds run at opt-level 0, so LLVM does not re-lose
-//! them).
-//!
-//! Why a per-crate flag and not `InlineAttr::Never` via a
-//! `codegen_fn_attrs` override: forcing `never` is ENCODED into the
-//! callee crate's metadata, and `compiler_builtins` — which must not
-//! call upstream monomorphizations — then fails to compile ("cannot
-//! call functions through upstream monomorphizations") because it can
-//! no longer MIR-inline `core`'s integer helpers. `-Z inline-mir=no`
-//! is a CONSUMER-side pass toggle: nothing changes in metadata, and
-//! `compiler_builtins` keeps its default (inlining) behavior.
-//!
-//! Semantics note: this changes PERFORMANCE of the measured build, not
-//! behavior — the same trade `-C instrument-coverage` already makes.
+//! `RUSTC_WRAPPER` that runs rustc and, when `VERUS_SPEC_CHECK_COVDRIVER_OUT`/`_NEEDLES` are set, writes a MIR branch manifest per crate.
+//! Reads functions before codegen so inlined std targets keep a def-path and arm inventory.
 
 #![feature(rustc_private)]
 
@@ -116,7 +38,6 @@ impl Callbacks for CovManifest {
     }
 }
 
-/// The `--crate-name` value of this invocation, if present.
 fn crate_name_arg(args: &[String]) -> Option<&str> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -130,8 +51,6 @@ fn crate_name_arg(args: &[String]) -> Option<&str> {
     None
 }
 
-/// Final path segment of a def-path string, generic args stripped:
-/// `alloc::vec::Vec::<T, A>::push` -> `push`,
 /// `<alloc::vec::Vec<T, A> as Deref>::deref` -> `deref`.
 fn last_segment(def_path: &str) -> &str {
     let tail = def_path.rsplit("::").next().unwrap_or(def_path);
@@ -139,7 +58,6 @@ fn last_segment(def_path: &str) -> &str {
 }
 
 fn emit_manifest(tcx: TyCtxt<'_>, out_dir: &Path, needles: &[String]) {
-    // Never inventory host plumbing.
     if tcx
         .crate_types()
         .iter()
@@ -176,19 +94,8 @@ fn emit_manifest(tcx: TyCtxt<'_>, out_dir: &Path, needles: &[String]) {
             let TerminatorKind::SwitchInt { targets, .. } = &terminator.kind else {
                 continue;
             };
-            // Per-arm TARGET spans: the span of each successor block's
-            // first statement (or its terminator when statement-less).
-            // These are the anchors the consumer maps against llvm-cov
-            // REGION records to witness arm execution — match-based
-            // bodies get no llvm "branches" records, but every arm body
-            // is its own counted region.
-            //
-            // An `otherwise` edge into a bare `unreachable` block (the
-            // lowering of an exhaustive match's impossible default) is
-            // NOT a real arm: it cannot execute by construction, so it
-            // is excluded from both the arm count and the spans —
-            // counting it would make every exhaustive match one arm
-            // short forever.
+            // Arm spans anchor llvm-cov region records; match bodies get no "branches" records.
+            // Bare `unreachable` otherwise-edges are excluded, else exhaustive matches stay one arm short.
             let arm_spans: Vec<String> = targets
                 .all_targets()
                 .iter()
@@ -240,8 +147,7 @@ fn emit_manifest(tcx: TyCtxt<'_>, out_dir: &Path, needles: &[String]) {
         "crate": crate_name.as_str(),
         "entries": entries,
     });
-    // One fragment per (crate, stable id): distinct versions of one
-    // crate name in the graph write distinct files.
+    // Stable id keeps distinct versions of one crate name in separate files.
     let stable_id = tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE);
     let file = out_dir.join(format!(
         "{}-{:016x}.json",
@@ -266,8 +172,7 @@ fn read_needles(path: &Path) -> Vec<String> {
 
 fn main() -> std::process::ExitCode {
     let mut args: Vec<String> = std::env::args().collect();
-    // RUSTC_WRAPPER protocol: argv[1] is the real rustc path; drop it —
-    // rustc_driver below IS this toolchain's rustc.
+    // argv[1] is the real rustc; rustc_driver replaces it.
     if args.len() > 1 {
         let arg1 = Path::new(&args[1]);
         if arg1
@@ -278,9 +183,7 @@ fn main() -> std::process::ExitCode {
             args.remove(1);
         }
     }
-    // This binary does not live in the toolchain, so rustc's sysroot
-    // inference (relative to the executable) fails; the orchestrator
-    // provides the toolchain sysroot explicitly.
+    // Sysroot inference fails since this binary lives outside the toolchain.
     let has_sysroot = args
         .iter()
         .any(|a| a == "--sysroot" || a.starts_with("--sysroot="));
@@ -291,10 +194,7 @@ fn main() -> std::process::ExitCode {
         }
     }
 
-    // No-MIR-inline mode: keep matched (and all other) fns codegened as
-    // per-crate instances so their coverage records survive. Never
-    // applied to `compiler_builtins`, which REQUIRES MIR inlining of
-    // core's helpers (see module docs).
+    // MIR inlining erases coverage records; `compiler_builtins` must keep it to avoid upstream monomorphizations.
     let no_mir_inline = matches!(
         std::env::var("VERUS_SPEC_CHECK_COVDRIVER_NO_MIR_INLINE"),
         Ok(v) if !v.is_empty() && v != "0"

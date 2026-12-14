@@ -1,4 +1,4 @@
-//! `external_vcheck_provide!` -- trusted exec stub for testing of spec 
+//! `external_vcheck_provide!` -- trusted exec stub for testing of spec
 //! functions defined **outside** the current `verus!` block
 //! (in another crate you don't control, e.g. `vstd`, or a public spec fn whose
 //! body isn't recoverable).
@@ -33,8 +33,8 @@
 //! ```
 //!
 //! The declaration must sit in the same `verus!` block as the `#[vcheck]` fn so
-//! the whole-block `#[vcheck]` pass can (a) treat `is_sorted` as resolved — it
-//! will not emit the Tier-aware "external spec fn" diagnostic — and (b) thread
+//! the whole-block `#[vcheck]` pass can (a) treat `is_sorted` as resolved (it
+//! will not emit the Tier-aware "external spec fn" diagnostic) and (b) thread
 //! the provided name into the harness so `is_sorted(..)` lowers to
 //! `exec_is_sorted(..)`. The trusted body is `#[cfg(test)]`-only (it lives in
 //! the generated harness module), so it never participates in verification.
@@ -44,8 +44,6 @@ use quote::quote;
 use verus_syn::parse::{Parse, ParseStream};
 use verus_syn::{Error, FnArgKind, Ident, ItemFn, ReturnType};
 
-/// Parsed `external_vcheck_provide! { fn ...; fn ...; }` body: a sequence of
-/// trusted exec stub functions written with spec-level signatures.
 pub struct ExternalProvide {
     pub fns: Vec<ItemFn>,
 }
@@ -60,9 +58,7 @@ impl Parse for ExternalProvide {
     }
 }
 
-/// The names of the spec fns provided by an `external_vcheck_provide!` body, used
-/// by the `#[vcheck]` whole-block pass to (a) suppress the Tier-aware diagnostic
-/// and (b) register them as harness-renamable spec fns.
+/// Names that the `#[vcheck]` pass treats as resolved, harness-renamable spec fns.
 pub fn provided_names(tokens: TokenStream2) -> Vec<String> {
     match verus_syn::parse2::<ExternalProvide>(tokens) {
         Ok(p) => p.fns.iter().map(|f| f.sig.ident.to_string()).collect(),
@@ -70,11 +66,7 @@ pub fn provided_names(tokens: TokenStream2) -> Vec<String> {
     }
 }
 
-/// Compile a single trusted stub into its `exec_<name>` companion. Parameters
-/// are lowered to their exec *reference* form and the return type to its exec
-/// *owned* form - exactly mirroring what the engine emits for an in-block spec
-/// fn - so the harness's `exec_<name>(<stripped deep_view args>)` call type-
-/// checks identically whether the spec fn is in-block or externally provided.
+/// Mirrors the engine's in-block companion types so harness calls type-check either way.
 fn emit_one(f: &ItemFn) -> Result<TokenStream2, Error> {
     if let Some(recv) = f.sig.inputs.iter().find_map(|p| match &p.kind {
         FnArgKind::Receiver(r) => Some(r),
@@ -91,11 +83,7 @@ fn emit_one(f: &ItemFn) -> Result<TokenStream2, Error> {
     let spec_name = &f.sig.ident;
     let exec_name = Ident::new(&format!("exec_{spec_name}"), spec_name.span());
 
-    // `int` / `nat` in a twin signature lower to the runtime big-integer:
-    // params become `::verus_spec_check::SpecInt` (the harness passes SpecInt
-    // values for int-typed contract positions) and returns become
-    // `::verus_spec_check::SpecInt`. The trusted body operates on SpecInt, whose
-    // `__vcheck_int` ops are euclidean (matching Verus `int` semantics).
+    // `__vcheck_int` ops are euclidean, matching Verus `int` semantics.
     fn is_int_nat(ty: &verus_syn::Type) -> bool {
         if let verus_syn::Type::Path(tp) = ty {
             if tp.qself.is_none() && tp.path.segments.len() == 1 {
@@ -107,9 +95,7 @@ fn emit_one(f: &ItemFn) -> Result<TokenStream2, Error> {
     }
 
     let mut params: Vec<TokenStream2> = Vec::new();
-    // int/nat params accept anything `IntoSpecInt` (primitives from
-    // stripped `x as int` casts at call sites, or SpecInt from lifted
-    // arithmetic) and are shadow-lifted to SpecInt before the body runs.
+    // Accept `IntoSpecInt` since call sites may pass stripped `as int` primitives.
     let mut int_param_lifts: Vec<TokenStream2> = Vec::new();
     for input in &f.sig.inputs {
         if let FnArgKind::Typed(pt) = &input.kind {
@@ -149,10 +135,7 @@ fn emit_one(f: &ItemFn) -> Result<TokenStream2, Error> {
     })
 }
 
-/// Names of provided stubs whose return type is `int`/`nat` (their
-/// `exec_<name>` companion returns a `SpecInt`). The contract rewriter
-/// uses this to route casts/comparisons of their call results through
-/// the `__vcheck_int` domain.
+/// Lets the contract rewriter route uses of these results through `__vcheck_int`.
 pub fn int_returning_names(tokens: TokenStream2) -> Vec<String> {
     fn is_int_nat(ty: &verus_syn::Type) -> bool {
         if let verus_syn::Type::Path(tp) = ty {
@@ -177,11 +160,7 @@ pub fn int_returning_names(tokens: TokenStream2) -> Vec<String> {
     }
 }
 
-/// Emit the `exec_<name>` companions for every stub in an
-/// `external_vcheck_provide!` body. Returned tokens are placed inside the
-/// generated `#[cfg(test)]` harness module by `verus_spec_check::expand`, so they are
-/// invisible to verification and reachable by the harness without any `super::`
-/// qualification.
+/// Output goes inside the `#[cfg(test)]` harness module, so no `super::` is needed.
 pub fn emit_companions(tokens: TokenStream2) -> Result<TokenStream2, Error> {
     let parsed = verus_syn::parse2::<ExternalProvide>(tokens)?;
     let mut out = TokenStream2::new();

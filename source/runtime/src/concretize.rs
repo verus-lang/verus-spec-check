@@ -1,4 +1,4 @@
-//! `VcheckConcretize` — the developer-supplied bridge that lets `#[vcheck]`
+//! `VcheckConcretize`: the developer-supplied bridge that lets `#[vcheck]`
 //! property-test specifications written over an **abstract/opaque type** with
 //! an **uninterpreted view**.
 //!
@@ -16,7 +16,7 @@
 //!
 //! The engine can't run this directly: `UBig` is opaque (no way to sample a
 //! value) and `ubig_view` is `uninterp` (no executable meaning). Neither is
-//! recoverable from the spec text — it's irreducible semantic knowledge the
+//! recoverable from the spec text; it's irreducible semantic knowledge the
 //! developer holds.
 //!
 //! ## The bridge
@@ -46,28 +46,12 @@
 
 use crate::spec_int::SpecInt;
 
-/// The bridge from a sampleable primitive domain into an opaque type, plus an
-/// executable realization of that type's abstract view.
-///
-/// Implement once per opaque type whose specs you want to property-test. The
-/// associated `Sample` type is what the harness actually samples; it must have
-/// a generator for the active backend (`VcheckGen` for bolero, `VcheckStrategy` for
-/// proptest). The engine emits the generator call using the fully-associated
-/// path `<Self::Sample as ...>::...`, so it never needs to name the concrete
-/// `Sample` type.
 pub trait VcheckConcretize: Sized {
-    /// The primitive (or otherwise directly-sampleable) domain the harness
-    /// samples from. Bounded by `Clone + Debug` so the harness can hold and
-    /// report sampled values; the per-backend generator bound is enforced at
-    /// the emitted call site, not here (keeping this trait backend-agnostic).
+    /// Backend generator bound is enforced at the emitted call site to keep this trait backend-agnostic.
     type Sample: Clone + core::fmt::Debug;
 
-    /// Map a sampled value into an owned instance of the opaque type.
     fn vcheck_inject(sample: Self::Sample) -> Self;
 
-    /// Realize the type's abstract view as an executable, unbounded
-    /// mathematical integer. This is the concrete meaning of the `#[vcheck_view]`
-    /// spec fn (e.g. `ubig_view`). Because it returns a [`SpecInt`], contract
-    /// arithmetic (`+`/`-`/`*`) composes losslessly with no overflow bounds.
+    /// Executable meaning of the `#[vcheck_view]` spec fn, unbounded so contract arithmetic cannot overflow.
     fn vcheck_realize(&self) -> SpecInt;
 }

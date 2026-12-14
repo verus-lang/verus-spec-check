@@ -1,89 +1,47 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
-// Param / return type analysis
-// ---------------------------------------------------------------------------
-
-/// Categorisation of a parameter's type for harness-side strategy / call
-/// adaptation.
+/// Categorisation of a parameter's type for harness strategy and call adaptation.
 #[derive(Clone, Debug)]
 pub enum ParamShape {
-    /// `i64`, `u8`, `bool`, `char`, ...: harness gets a `T`, call site uses
-    /// `x` directly.
     Primitive(Type),
-    /// `&u8`, `&i32`, `&bool`, `&char`, ... -- reference to a primitive.
-    /// The harness samples the primitive by value and a pre-call `let`
-    /// binding borrows it so the call-site can pass `&id`. Contracts that
-    /// dereference via `*x` rewrite identically to bare `x` because the
-    /// underlying value is a Copy primitive.
+    /// `&T` for a primitive `T`; sampled by value and borrowed via a pre-call `let`.
     RefPrimitive(Type),
-    /// `Vec<E>` where `E` is a ParamElem (primitive or user-type Exec*).
     OwnedVec(ParamElem),
-    /// `VecDeque<E>`. Mirrors `OwnedVec` (spec view is `Seq<E>`), but has no
-    /// `as_slice()` (ring buffer), so every slice-view site materializes a
-    /// contiguous `Vec` via `::verus_spec_check::__vcheck_vecdeque_slice`.
+    /// `VecDeque<E>`; no `as_slice`, so slice views go through `__vcheck_vecdeque_slice`.
     OwnedVecDeque(ParamElem),
-    /// `&[E]`.
     Slice(ParamElem),
-    /// `[E; N]` -- fixed-size array. `N` is a const expression (an integer
-    /// literal after substitution by `#[vcheck(N = 4)]`). The harness samples
-    /// a `Vec<E>` of length `N` and converts via `core::array::from_fn`.
+    /// `[E; N]`; sampled as a length-`N` `Vec<E>` and converted at the call site.
     OwnedArray(ParamElem, Expr),
-    /// `&[E; N]` -- fixed-size array reference. Same shape as `OwnedArray`,
-    /// but the call site borrows the sampled array.
     RefArray(ParamElem, Expr),
-    /// `Option<E>`.
     OwnedOption(ParamElem),
-    /// `Result<T, E>`. Both T and E are `ParamElem` (one level of nesting).
     OwnedResult(ParamElem, ParamElem),
-    /// `HashMap<K, V>`. Both K and V are `ParamElem`.
     OwnedHashMap(ParamElem, ParamElem),
-    /// `HashSet<E>`.
     OwnedHashSet(ParamElem),
-    /// `BTreeMap<K, V>`. Spec view is `Map<K, V>`, identical to
-    /// `OwnedHashMap`; only the harness type and the concrete exec
-    /// companions differ. Routed to `MapSetKind::Map`.
     OwnedBTreeMap(ParamElem, ParamElem),
-    /// `BTreeSet<E>`. Spec view is `Set<E>`, identical to `OwnedHashSet`.
-    /// Routed to `MapSetKind::Set`
     OwnedBTreeSet(ParamElem),
-    /// An opaque foreign type `T` with a `#[vcheck_view]` view and a
-    /// `VcheckConcretize` impl (e.g. `UBig`)
+    /// Opaque foreign type with a `#[vcheck_view]` view and a `VcheckConcretize` impl (e.g. `UBig`).
     OpaqueConcretize(Ident),
-    /// `Multiset<E>` -- compiles to ExecMultiset<exec(E)>.
     OwnedMultiset(ParamElem),
-    /// `&UserType`.
     RefUserType(Ident),
-    /// `UserType` (owned).
     OwnedUserType(Ident),
-    /// `&str` -- string slice. The harness samples a `String` and passes
-    /// it via `as_str()`. Contracts that read `s@` get a deep_view onto the
-    /// `Seq<char>` projection (`s.chars().collect::<Vec<_>>()`).
+    /// `&str`; sampled as a `String` and passed via `as_str()`.
     RefStr,
-    /// `String` -- owned string. Harness samples directly.
     OwnedString,
-    /// `&mut <inner>`. 
     MutRef(Box<ParamShape>),
-    /// `Tracked<&PointsTo<V>>` -- a linear permission parameter.
+    /// `Tracked<..PointsTo<V>>` linear permission parameter.
     Resource {
         value_ty: Box<Type>,
         mode: ResourceMode,
         handle_ident: Option<Ident>,
         tier: Option<ResourceTier>,
     },
-    /// The exec handle coupled to a `Resource` permission param of the
-    /// same `V`: `PPtr<V>` (tier `Pptr`) or `*mut V` / `*const V` (tier
-    /// `Raw`). 
+    /// Exec handle (`PPtr<V>` or raw pointer) paired with a `Resource` param of the same `V`.
     ResourceHandle {
         value_ty: Box<Type>,
         tier: ResourceTier,
     },
-    /// `impl Fn(&T) -> bool`
     PredFn(ParamElem),
-    /// `&mut slice::Iter<'a, T>` / `&mut hash_set::Iter<'a, T>` /
-    /// `&mut Keys<'a, K, V>` -- an iterator parameter, sampled as
-    /// `(collection, cursor)` and materialized as a REAL iterator advanced
-    /// `cursor % (len+1)` steps.
+    /// `&mut` std iterator, sampled as `(collection, cursor)` and advanced `cursor % (len+1)` steps.
     IterState {
         kind: IterKind,
         elem: ParamElem,
@@ -91,42 +49,28 @@ pub enum ParamShape {
     },
 }
 
-/// Which std iterator family an `IterState` param belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IterKind {
-    /// `std::slice::Iter<'a, T>` -- container sampled as `Vec<T>`.
     SliceIter,
-    /// `std::collections::hash_set::Iter<'a, T>` -- container `HashSet<T>`.
     HashSetIter,
-    /// `std::collections::hash_map::Keys<'a, K, V>` -- container
-    /// `HashMap<K, V>`; the iteration order seq is over the keys.
+    /// `hash_map::Keys<'a, K, V>`, container `HashMap<K, V>`.
     HashMapKeys,
 }
 
-/// Borrow mode of a `Tracked<..>` permission parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceMode {
-    /// `Tracked<PointsTo<V>>` -- the callee consumes the permission.
     Owned,
-    /// `Tracked<&PointsTo<V>>` -- shared borrow; state can't change.
     Ref,
-    /// `Tracked<&mut PointsTo<V>>` -- mutable borrow; post-state may differ.
     MutRef,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceTier {
-    /// `PPtr<V>` + `simple_pptr::PointsTo<V>`: `PPtr::new`/`empty`,
-    /// teardown via `into_inner`/`free`, read-back via `take`.
     Pptr,
-    /// `*mut V` / `*const V` + `raw_ptr::PointsTo<V>`:
-    /// `allocate` + `ptr_mut_write`, teardown via `ptr_mut_read` +
-    /// `deallocate`, read-back via `ptr_mut_read`.
     Raw,
 }
 
-/// Element type used inside a parametrised collection (`Vec<E>`, `&[E]`,
-/// `Option<E>`, etc.) 
+/// Element type inside a parametrised collection (`Vec<E>`, `&[E]`, `Option<E>`, ...).
 #[derive(Clone, Debug)]
 pub enum ParamElem {
     Primitive(Type),
@@ -134,9 +78,12 @@ pub enum ParamElem {
 }
 
 impl ParamElem {
-    /// The type the harness samples for this element. For user types we
-    /// sample the user's OWN type (e.g. `User`), not the engine's `ExecUser`,
-    /// so the user never has to mention `Exec*`.
+    /// Same tokens as the harness type: user types are their own spec type.
+    pub fn spec_type(&self) -> TokenStream2 {
+        self.harness_type()
+    }
+
+    /// Harness sample type; user types sample their own type, never `Exec*`.
     pub fn harness_type(&self) -> TokenStream2 {
         match self {
             ParamElem::Primitive(ty) => quote! { #ty },
@@ -158,9 +105,7 @@ impl ParamShape {
                 let inner = e.harness_type();
                 quote! { ::std::collections::VecDeque<#inner> }
             }
-            // The harness samples the developer-declared `sample` type; the
-            // opaque value is materialized via the `inject` fn at the call
-            // site and in the contract's `view` substitution.
+            // Sampled as the declared `sample` type, materialized via `inject` at use sites.
             ParamShape::OpaqueConcretize(t) => {
                 let sample = concretize_info(&t.to_string())
                     .map(|i| parse_concretize_type(&i.sample))
@@ -168,9 +113,7 @@ impl ParamShape {
                 quote! { #sample }
             }
             ParamShape::OwnedArray(e, _) | ParamShape::RefArray(e, _) => {
-                // Sample as a Vec<E>; fixed-length convergence is enforced
-                // by the strategy decl (vec(elem_strategy, N..=N)). The
-                // harness converts the Vec to `[E; N]` at the call site.
+                // Fixed length is enforced by the strategy (`N..=N`).
                 let inner = e.harness_type();
                 quote! { ::std::vec::Vec<#inner> }
             }
@@ -201,33 +144,26 @@ impl ParamShape {
                 let inner = e.harness_type();
                 quote! { ::std::collections::BTreeSet<#inner> }
             }
-            // For `Multiset<T>` the engine compiles to `ExecMultiset<T>`; the
-            // proptest harness gets a `HashMap<T, usize>` and wraps it in
-            // `ExecMultiset { m: ... }` at the call site.
+            // Sampled as `HashMap<T, usize>`, wrapped in `ExecMultiset` at the call site.
             ParamShape::OwnedMultiset(e) => {
                 let inner = e.harness_type();
                 quote! { ::std::collections::HashMap<#inner, usize> }
             }
             ParamShape::RefUserType(name) | ParamShape::OwnedUserType(name) => {
-                // Sample the user's OWN type, not Exec*.
                 quote! { #name }
             }
             ParamShape::RefStr | ParamShape::OwnedString => {
                 quote! { ::std::string::String }
             }
             ParamShape::MutRef(inner) => inner.harness_type(),
-            // Permission param
             ParamShape::Resource { value_ty, .. } => {
                 quote! { ::std::option::Option<#value_ty> }
             }
-            // Handle para
             ParamShape::ResourceHandle { .. } => quote! { () },
-            // Predicate param
             ParamShape::PredFn(e) => {
                 let inner = e.harness_type();
                 quote! { ::verus_spec_check::VcheckPred<#inner> }
             }
-            // Iterator param
             ParamShape::IterState {
                 kind,
                 elem,
@@ -251,17 +187,15 @@ impl ParamShape {
         }
     }
 
-    /// What to put in the call to `super::<fn>(...)` at the harness site.
+    /// Argument expression for the real `super::<fn>(...)` call.
     fn arg_for_real_call(&self, harness_ident: &Ident) -> TokenStream2 {
         match self {
             ParamShape::Primitive(_) => quote! { #harness_ident },
-            // `&Primitive` materializes via a `let` ref-binding stamped
-            // by `pre_call_binding`
+            // Bound by `pre_call_binding`.
             ParamShape::RefPrimitive(_) => quote! { &#harness_ident },
             ParamShape::OwnedVec(_) | ParamShape::OwnedVecDeque(_) => {
                 quote! { #harness_ident.clone() }
             }
-            // Inject the sampled value into the opaque type and pass a borrow.
             ParamShape::OpaqueConcretize(t) => {
                 let inject = concretize_info(&t.to_string())
                     .map(|i| i.inject_expr(t))
@@ -270,15 +204,12 @@ impl ParamShape {
             }
             ParamShape::Slice(_) => quote! { #harness_ident.as_slice() },
             ParamShape::OwnedArray(elem, len) => {
-                // `[E; N]` by value: use array::from_fn to map the sampled
-                // Vec into a fixed-size array.
                 let elem_ty = elem.harness_type();
                 quote! {
                     ::core::array::from_fn::<#elem_ty, #len, _>(|i| #harness_ident[i].clone())
                 }
             }
             ParamShape::RefArray(elem, len) => {
-                // `&[E; N]`: build the array, then borrow.
                 let elem_ty = elem.harness_type();
                 quote! {
                     &::core::array::from_fn::<#elem_ty, #len, _>(|i| #harness_ident[i].clone())
@@ -296,21 +227,16 @@ impl ParamShape {
                     #v::contrib::exec_spec::ExecMultiset { m: #harness_ident.clone() }
                 }
             }
-            // The user's exec fn takes their OWN type (`&User` / `User`).
             ParamShape::RefUserType(_) => quote! { &#harness_ident },
             ParamShape::OwnedUserType(_) => quote! { #harness_ident.clone() },
             ParamShape::RefStr => quote! { #harness_ident.as_str() },
             ParamShape::OwnedString => quote! { #harness_ident.clone() },
             ParamShape::Resource { .. } => {
-                // `Vstd` resolves to `crate` when expanding inside vstd
-                // itself (the in-place instrumentation case) and `::vstd`
-                // downstream.
+                // `Vstd` is `crate` inside vstd itself and `::vstd` downstream.
                 let v = crate::syntax::Vstd(harness_ident.span());
                 quote! { #v::prelude::Tracked::assume_new() }
             }
-            // Handle param: by the time the call happens, the sampled `()`
-            // binding has been shadowed with `guard.handle()` (see the
-            // paired Resource's `pre_call_binding`), so pass it through.
+            // Already shadowed with `guard.handle()` by the paired Resource's `pre_call_binding`.
             ParamShape::ResourceHandle { .. } => quote! { #harness_ident },
             ParamShape::MutRef(inner) => match inner.as_ref() {
                 ParamShape::Slice(_) => quote! { #harness_ident.as_mut_slice() },
@@ -326,11 +252,7 @@ impl ParamShape {
         }
     }
 
-    /// Emit a pre-call `let` binding for shapes that need to materialize a
-    /// non-temporary so the borrow can outlive the call. Returns
-    /// `(prebound_ident, let_stmt)` if a pre-binding is needed; the harness
-    /// uses `prebound_ident` as the call argument in place of the
-    /// `arg_for_real_call` form.
+    /// Pre-call `let` for shapes whose borrow must outlive a temporary; returns `(ident, stmt)`.
     pub fn pre_call_binding(&self, harness_ident: &Ident) -> Option<(Ident, TokenStream2)> {
         match self {
             ParamShape::OwnedArray(elem, len) | ParamShape::RefArray(elem, len) => {
@@ -342,9 +264,7 @@ impl ParamShape {
                 };
                 Some((bound, stmt))
             }
-            // `&Primitive`: bind a local reference so the address is
-            // stable across the call (avoids temporary borrows of a
-            // freshly-named pattern binding).
+            // Stable address across the call, avoiding a temporary borrow.
             ParamShape::RefPrimitive(ty) => {
                 let bound = format_ident!("__vcheck_ref_{}", harness_ident);
                 let stmt = quote! {
@@ -353,9 +273,6 @@ impl ParamShape {
                 Some((bound, stmt))
             }
             ParamShape::MutRef(inner) => match inner.as_ref() {
-                // `&mut [E; N]`: same shape as the immutable OwnedArray
-                // prebinding, but the local must be `mut` so the call
-                // can mutate through `&mut bound`.
                 ParamShape::OwnedArray(elem, len) => {
                     let elem_ty = elem.harness_type();
                     let bound = format_ident!("__vcheck_arr_{}", harness_ident);
@@ -367,10 +284,7 @@ impl ParamShape {
                 }
                 _ => inner.pre_call_binding(harness_ident),
             },
-            // Iterator param: build the live iterator from the container
-            // local (bound in `pre_state_let`) and advance it to the
-            // sampled cursor. Emitted after the requires filters, so
-            // rejected samples never construct iterators.
+            // Emitted after requires filters so rejected samples never build iterators.
             ParamShape::IterState { kind, .. } => {
                 let c = format_ident!("__vcheck_iter_c_{}", harness_ident);
                 let cur = format_ident!("__vcheck_iter_cur_{}", harness_ident);
@@ -387,10 +301,7 @@ impl ParamShape {
                 };
                 Some((bound, stmt))
             }
-            // Permission param: materialize the sampled model into real
-            // memory (constructor replay -- real alloc + optional write)
-            // and shadow the paired handle binding with the materialized
-            // pointer. 
+            // Replays the constructor into real memory and shadows the paired handle with the pointer.
             ParamShape::Resource {
                 value_ty,
                 handle_ident,
@@ -403,24 +314,15 @@ impl ParamShape {
                     .expect("resource param must be paired before emission");
                 let tier = tier.expect("tier set by pairing");
                 let v = crate::syntax::Vstd(harness_ident.span());
-                // The constructor / teardown operations are emitted HERE
-                // (as non-capturing closures coerced to fn pointers) rather
-                // than baked into a vstd_ext trait impl, so they
-                // monomorphize against whichever vstd is in scope at the
-                // expansion site -- `crate` when instrumenting vstd itself,
-                // `::vstd` downstream. See `VcheckDynResourceGuard`.
+                // Ops emitted here, not in a vstd_ext impl, so they bind to whichever vstd is in scope.
                 let ops = match tier {
                     ResourceTier::Pptr => quote! {
-                        // Init(v): certified alloc+write (view pinned to Init(v)).
                         |__vcheck_v: #value_ty| #v::simple_pptr::PPtr::<#value_ty>::new(__vcheck_v).0,
-                        // Uninit: certified alloc (view pinned to Uninit).
                         || #v::simple_pptr::PPtr::<#value_ty>::empty().0,
-                        // Teardown, model says Init: move the payload out
-                        // (dropping it exactly once), then free.
+                        // Move the payload out (dropping it exactly once), then free.
                         |__vcheck_h: #v::simple_pptr::PPtr<#value_ty>| {
                             let _ = __vcheck_h.into_inner(#v::prelude::Tracked::assume_new());
                         },
-                        // Teardown, model says Uninit: free raw memory only.
                         |__vcheck_h: #v::simple_pptr::PPtr<#value_ty>| {
                             __vcheck_h.free(#v::prelude::Tracked::assume_new());
                         },
@@ -447,8 +349,7 @@ impl ParamShape {
                             __vcheck_p8 as *mut #value_ty
                         },
                         |__vcheck_h: *mut #value_ty| {
-                            // Move the payload out (dropping it exactly
-                            // once), then release the raw allocation.
+                            // Move the payload out (dropping it exactly once), then deallocate.
                             let _ = #v::raw_ptr::ptr_mut_read(
                                 __vcheck_h,
                                 #v::prelude::Tracked::assume_new(),
@@ -472,19 +373,14 @@ impl ParamShape {
                         },
                     },
                 };
-                // `&mut` permissions transition the guard after the call
-                // (mark_* / read_back take `&mut self`); shared borrows
-                // never touch it again. `allow(unused_mut)` keeps the
-                // no-directive `&mut` case warning-free.
+                // Only `&mut` guards transition after the call; `allow(unused_mut)` covers the no-directive case.
                 let let_guard = if matches!(mode, ResourceMode::MutRef) {
                     quote! { #[allow(unused_mut)] let mut #guard }
                 } else {
                     quote! { let #guard }
                 };
                 let stmt = quote! {
-                    // Consume the `()` placeholder the handle binder
-                    // sampled, so the shadowing below doesn't leave an
-                    // unused-variable warning in the generated harness.
+                    // Consume the sampled `()` placeholder to avoid an unused-variable warning.
                     let _ = &#handle;
                     #let_guard = ::verus_spec_check_vstd_ext::resource::VcheckDynResourceGuard::materialize(
                         ::verus_spec_check_vstd_ext::exec_mem_contents_from_option(
@@ -500,8 +396,6 @@ impl ParamShape {
         }
     }
 
-    /// Like `arg_for_real_call`, but uses a pre-bound name when one was
-    /// produced by `pre_call_binding`.
     pub fn arg_with_optional_prebinding(
         &self,
         harness_ident: &Ident,
@@ -510,42 +404,27 @@ impl ParamShape {
         match (self, prebound) {
             (ParamShape::OwnedArray(_, _), Some(b)) => quote! { #b },
             (ParamShape::RefArray(_, _), Some(b)) => quote! { &#b },
-            // `&Primitive`: the prebinding is already `let bound: &T =
-            // &harness;`, so pass it through directly.
             (ParamShape::RefPrimitive(_), Some(b)) => quote! { #b },
-            // `&mut [E; N]`: the prebinding materializes a mutable
-            // `[E; N]` local (see `pre_call_binding`); pass it by
-            // mutable ref.
             (ParamShape::MutRef(inner), Some(b))
                 if matches!(inner.as_ref(), ParamShape::OwnedArray(_, _)) =>
             {
                 quote! { &mut #b }
             }
-            // Iterator param: pass the cursor-advanced live iterator.
             (ParamShape::IterState { .. }, Some(b)) => quote! { &mut #b },
             _ => self.arg_for_real_call(harness_ident),
         }
     }
 
-    /// What does `<param>.deep_view()` (or `*self` for a method receiver)
-    /// become in a contract clause? The result is the `Exec*` value the
-    /// `exec_*` spec fns expect. For user types we convert via the generated
-    /// `__vcheck_to_exec_*` fn.
+    /// Contract form of `<param>.deep_view()`: the `Exec*` value the `exec_*` spec fns expect.
     pub fn call_form_for_deep_view(&self, harness_ident: &Ident) -> TokenStream2 {
         match self {
             ParamShape::Primitive(_) => quote! { #harness_ident },
-            // `&Primitive` is Copy; contracts that deref see the same
-            // value as the bare harness binding.
             ParamShape::RefPrimitive(_) => quote! { #harness_ident },
             ParamShape::OwnedVec(_) => quote! { #harness_ident.as_slice() },
-            // `VecDeque` has no `as_slice`; materialize a contiguous `Vec`
-            // of its front-to-back order, then slice that.
             ParamShape::OwnedVecDeque(_) => {
                 quote! { ::verus_spec_check::__vcheck_vecdeque_slice(&#harness_ident).as_slice() }
             }
-            // In the contract the param stands for a borrow of the injected
-            // opaque value (params of view-based specs are `&T`), so `view(a)`
-            // -> `realize(a)` composes to `realize(&inject(sample))`.
+            // Params of view-based specs are `&T`, so this composes to `realize(&inject(sample))`.
             ParamShape::OpaqueConcretize(t) => {
                 let inject = concretize_info(&t.to_string())
                     .map(|i| i.inject_expr(t))
@@ -554,9 +433,6 @@ impl ParamShape {
             }
             ParamShape::Slice(_) => quote! { #harness_ident.as_slice() },
             ParamShape::OwnedArray(_, _) | ParamShape::RefArray(_, _) => {
-                // Treat the sampled `Vec<E>` as a slice for the `Exec*`
-                // companion's purposes; this matches how `&[E]` deep_view
-                // is dispatched.
                 quote! { #harness_ident.as_slice() }
             }
             ParamShape::OwnedOption(_) => quote! { &#harness_ident },
@@ -572,34 +448,18 @@ impl ParamShape {
                 }
             }
             ParamShape::RefUserType(name) | ParamShape::OwnedUserType(name) => {
-                // Fully-qualified trait call so it (a) resolves across files
-                // by trait lookup and (b) triggers the ToExecModel
-                // `on_unimplemented` diagnostic if the type was never
-                // `#[vcheck_provide]`'d. (Method syntax `x.to_exec_model()`
-                // would yield a generic E0599 instead.)
+                // Fully-qualified so it resolves across files and triggers `ToExecModel`'s `on_unimplemented` (method syntax gives E0599).
                 quote! {
                     &<#name as ::verus_spec_check::ToExecModel>::to_exec_model(&#harness_ident)
                 }
             }
             ParamShape::RefStr | ParamShape::OwnedString => {
-                // Lower the spec view `s@: Seq<char>` to a runtime
-                // `Vec<char>` via `__vcheck_str_chars`, then take a slice. We
-                // call the runtime helper (rather than emitting a block) to
-                // keep the rewritten clause a flat call expression -- block
-                // syntax `{ ... }` trips proptest's format-string scanner
-                // inside `prop_assert!`.
+                // Helper call, not a block: `{ ... }` trips proptest's format-string scanner in `prop_assert!`.
                 quote! {
                     ::verus_spec_check::__vcheck_str_chars(&#harness_ident).as_slice()
                 }
             }
-            // For `&mut <inner>`, the *post-call* deep_view is the inner
-            // shape's normal call form. The pre-call view is computed
-            // separately and stashed in `pre_view_for` keyed on the ident.
-            //
-            // Special case for `&mut [E; N]`: the call mutates a
-            // separately-materialized `[E; N]` local
-            // (`__vcheck_arr_<id>`), so the deep_view must read from that
-            // bound array, NOT the Vec that was the harness binding.
+            // Post-call view; `&mut [E; N]` reads the materialized `__vcheck_arr_<id>`, not the harness Vec.
             ParamShape::MutRef(inner) => match inner.as_ref() {
                 ParamShape::OwnedArray(_, _) => {
                     let arr_id = format_ident!("__vcheck_arr_{}", harness_ident);
@@ -607,26 +467,15 @@ impl ParamShape {
                 }
                 _ => inner.call_form_for_deep_view(harness_ident),
             },
-            // Permission param: `perm@`-style whole-view projections are
-            // rejected in the resource clause pre-pass (only method
-            // projections are supported), so this form is defensive: point
-            // at the shadow model.
+            // Defensive: whole-view projections are rejected in the resource pre-pass.
             ParamShape::Resource { .. } => {
                 let model = resource_model_ident(harness_ident);
                 quote! { &#model }
             }
-            // Handle param: by contract-eval time the binding holds the
-            // materialized `PPtr<V>` (Copy).
             ParamShape::ResourceHandle { .. } => quote! { #harness_ident },
-            // Predicate param: contracts never take the pred's deep_view;
-            // occurrences appear only under `call_ensures`/`call_requires`,
-            // which route through `VcheckPred::models`/`requires`. Defensive
-            // passthrough.
+            // Defensive: preds are only reached via `call_ensures`/`call_requires`.
             ParamShape::PredFn(_) => quote! { #harness_ident },
-            // Iterator param: post-call view. `.1` (the sequence) is
-            // constant across `next()` per vstd's own spec, so the
-            // pre-call tuple is correct for it; `.0` (the cursor) is NOT
-            // updated post-call -- see the variant's documented limitation.
+            // `.1` is constant across `next()`; `.0` is NOT updated post-call.
             ParamShape::IterState { .. } => {
                 let cur = format_ident!("__vcheck_iter_cur_{}", harness_ident);
                 let order = format_ident!("__vcheck_iter_order_{}", harness_ident);
@@ -635,26 +484,8 @@ impl ParamShape {
         }
     }
 
-    /// For `&mut`-receiving shapes, build a *value* (cloned where
-    /// necessary) that captures the pre-call deep_view of `harness_ident`.
-    /// The snapshot is stored in a local before the call so that
-    /// `old(<id>)@` rewrites in the contract resolve to it. Returns `None`
-    /// for non-mut shapes -- they don't need a separate pre-state because
-    /// the post-call value is the same as the pre-call value.
-    ///
-    /// The snapshot deliberately materializes an OWNED value (not a
-    /// borrow), so that mutation through the `&mut` arg doesn't invalidate
-    /// it. For `OwnedVec`/`OwnedHashMap`/`OwnedHashSet`/`OwnedString`/
-    /// `OwnedOption`/`OwnedUserType` the harness binding already holds an
-    /// owned value, so a `.clone()` is sufficient. The snapshot is
-    /// returned in the form expected by `call_form_for_deep_view` (e.g.
-    /// `slice` for `OwnedVec`) so the rewriter can substitute it
-    /// pointwise wherever `<id>@` would have appeared.
+    /// Owned pre-call deep_view of a `&mut` param, so `old(<id>)@` survives mutation; `None` for non-mut shapes.
     pub fn pre_call_view_snapshot(&self, harness_ident: &Ident) -> Option<TokenStream2> {
-        // Iterator param: the vstd view is `(int, Seq<T>)`. Expose the
-        // sampled cursor and the materialized iteration order (both bound
-        // in `pre_state_let`) as a runtime tuple, so `old(<id>)@.0` /
-        // `old(<id>)@.1` project naturally.
         if let ParamShape::IterState { .. } = self {
             let cur = format_ident!("__vcheck_iter_cur_{}", harness_ident);
             let order = format_ident!("__vcheck_iter_order_{}", harness_ident);
@@ -664,26 +495,14 @@ impl ParamShape {
             ParamShape::MutRef(inner) => inner,
             _ => return None,
         };
-        // For each owned shape, we just clone the harness binding into a
-        // snapshot ident; the deep_view path then reads from the snapshot.
-        // The actual snapshot value is stored in a local named
-        // `__vcheck_pre_<id>` and returned here as the deep_view form for
-        // the contract rewriter.
         let snap = format_ident!("__vcheck_pre_{}", harness_ident);
         match inner.as_ref() {
             ParamShape::OwnedVec(_) => Some(quote! { #snap.as_slice() }),
-            // `&mut VecDeque<E>`: snapshot is the cloned deque; materialize
-            // its contiguous order via the runtime helper, then slice.
             ParamShape::OwnedVecDeque(_) => Some(quote! {
                 ::verus_spec_check::__vcheck_vecdeque_slice(&#snap).as_slice()
             }),
-            // `&mut [E]`: harness binding is `Vec<E>`, so snapshot is
-            // the cloned Vec; expose as a slice for spec companions.
             ParamShape::Slice(_) => Some(quote! { #snap.as_slice() }),
-            // `&mut [E; N]`: harness binding is the `Vec<E>` strategy
-            // value (NOT the array, because the array is built
-            // post-snapshot via `pre_call_binding`). The deep_view of
-            // the pre state is therefore over the Vec's items.
+            // Harness binding is the Vec; the array is built after the snapshot.
             ParamShape::OwnedArray(_, _) => Some(quote! { #snap.as_slice() }),
             ParamShape::OwnedString => Some(quote! {
                 ::verus_spec_check::__vcheck_str_chars(&#snap).as_slice()
@@ -696,25 +515,14 @@ impl ParamShape {
             | ParamShape::OwnedBTreeSet(_)
             | ParamShape::OwnedUserType(_) => Some(quote! { &#snap }),
             ParamShape::Primitive(_) => Some(quote! { #snap }),
-            // `&Primitive`: snapshot is the primitive itself; spec
-            // companions read it directly.
             ParamShape::RefPrimitive(_) => Some(quote! { #snap }),
             _ => None,
         }
     }
 
-    /// Emit the `let __vcheck_pre_<id> = ...;` statement that captures the
-    /// pre-call value of a `&mut`-shaped param. Paired with
-    /// `pre_call_view_snapshot`. Returns `None` for non-mut shapes.
+    /// `let __vcheck_pre_<id> = ...;` paired with `pre_call_view_snapshot`.
     pub fn pre_state_let(&self, harness_ident: &Ident) -> Option<TokenStream2> {
-        // Permission param: lower the sampled `Option<V>` into the
-        // `ExecMemContents<V>` shadow model. Emitted with the pre-state
-        // snapshots (i.e. BEFORE the requires filters) because requires
-        // clauses over the permission evaluate on this model -- that's what
-        // lets precondition filtering run without materializing memory
-        // for rejected samples. Shared borrows are state-constant, so this
-        // one model serves pre- and post-state alike; `&mut` permissions
-        // read post-state from a separate post model (see resource.rs).
+        // Before requires filters so requires can filter on the model without materializing memory.
         if let ParamShape::Resource { .. } = self {
             let model = resource_model_ident(harness_ident);
             return Some(quote! {
@@ -723,12 +531,7 @@ impl ParamShape {
                 );
             });
         }
-        // Iterator param: bind the container, materialize its iteration
-        // order ONCE (stable for an untouched container, so the live
-        // iterator built later in `pre_call_binding` yields exactly this
-        // sequence), and normalize the sampled cursor into 0..=len.
-        // Emitted with the pre-state snapshots (before requires filters)
-        // because contracts can reference the view from `requires` too.
+        // Order materialized once (stable, so the later live iterator matches); before requires filters.
         if let ParamShape::IterState { kind, elem, .. } = self {
             let c = format_ident!("__vcheck_iter_c_{}", harness_ident);
             let cur = format_ident!("__vcheck_iter_cur_{}", harness_ident);
@@ -755,154 +558,82 @@ impl ParamShape {
             _ => return None,
         };
         let snap = format_ident!("__vcheck_pre_{}", harness_ident);
-        // `&mut VecDeque<E>`: `VecDeque::clone` walks elements one by one
-        // (no `Copy` memcpy specialization like `Vec`'s), so cloning a
-        // length-boundary ZST deque from the boundary strategy arm would
-        // never terminate. The runtime helper replicates ZST deques in
-        // O(1) and falls back to `clone` for sized elements.
+        // `VecDeque::clone` never terminates on boundary-length ZST deques; the helper is O(1) for them.
         if matches!(inner.as_ref(), ParamShape::OwnedVecDeque(_)) {
             return Some(quote! {
                 let #snap = ::verus_spec_check::__vcheck_vecdeque_snapshot(&#harness_ident);
             });
         }
-        // A blanket clone covers the remaining shapes we currently
-        // support (Owned*, String, primitive). Non-Clone shapes wouldn't
-        // be routed here because emit_harness rejects them.
+        // Non-Clone shapes are rejected earlier by emit_harness.
         Some(quote! {
             let #snap = #harness_ident.clone();
         })
     }
 
-    /// The spec-side type the original parameter ends up viewed as, for the
-    /// purposes of synthesising helper spec fns (quantifier lifting).
-    /// Returned as an UNQUALIFIED type path because the engine recognises
-    /// `Seq<T>`, `Map<K,V>`, etc. only when written without a leading path.
+    /// Spec-side view type for synthesised helper spec fns; unqualified so the engine recognises `Seq`/`Map`/etc.
     pub fn spec_type(&self) -> TokenStream2 {
         match self {
             ParamShape::Primitive(ty) => quote! { #ty },
             ParamShape::RefPrimitive(ty) => quote! { #ty },
-            // The opaque type's view is a mathematical integer.
             ParamShape::OpaqueConcretize(_) => quote! { int },
             ParamShape::OwnedVec(e) | ParamShape::Slice(e) | ParamShape::OwnedVecDeque(e) => {
-                let inner = match e {
-                    ParamElem::Primitive(t) => quote! { #t },
-                    ParamElem::UserType(n) => quote! { #n },
-                };
+                let inner = e.spec_type();
                 quote! { Seq<#inner> }
             }
             ParamShape::OwnedArray(e, _) | ParamShape::RefArray(e, _) => {
-                // Spec view of `[E; N]` is a `Seq<E>`; the engine treats it
-                // identically to a slice for the purpose of contract
-                // companions.
-                let inner = match e {
-                    ParamElem::Primitive(t) => quote! { #t },
-                    ParamElem::UserType(n) => quote! { #n },
-                };
+                let inner = e.spec_type();
                 quote! { Seq<#inner> }
             }
             ParamShape::OwnedOption(e) => {
-                let inner = match e {
-                    ParamElem::Primitive(t) => quote! { #t },
-                    ParamElem::UserType(n) => quote! { #n },
-                };
+                let inner = e.spec_type();
                 quote! { Option<#inner> }
             }
             ParamShape::OwnedResult(t, e) => {
-                let tt = match t {
-                    ParamElem::Primitive(t) => quote! { #t },
-                    ParamElem::UserType(n) => quote! { #n },
-                };
-                let et = match e {
-                    ParamElem::Primitive(t) => quote! { #t },
-                    ParamElem::UserType(n) => quote! { #n },
-                };
+                let tt = t.spec_type();
+                let et = e.spec_type();
                 quote! { Result<#tt, #et> }
             }
             ParamShape::OwnedHashMap(k, v) => {
-                let kt = match k {
-                    ParamElem::Primitive(t) => quote! { #t },
-                    ParamElem::UserType(n) => quote! { #n },
-                };
-                let vt = match v {
-                    ParamElem::Primitive(t) => quote! { #t },
-                    ParamElem::UserType(n) => quote! { #n },
-                };
+                let kt = k.spec_type();
+                let vt = v.spec_type();
                 quote! { Map<#kt, #vt> }
             }
             ParamShape::OwnedHashSet(e) => {
-                let inner = match e {
-                    ParamElem::Primitive(t) => quote! { #t },
-                    ParamElem::UserType(n) => quote! { #n },
-                };
+                let inner = e.spec_type();
                 quote! { Set<#inner> }
             }
             ParamShape::OwnedBTreeMap(k, v) => {
-                let kt = match k {
-                    ParamElem::Primitive(t) => quote! { #t },
-                    ParamElem::UserType(n) => quote! { #n },
-                };
-                let vt = match v {
-                    ParamElem::Primitive(t) => quote! { #t },
-                    ParamElem::UserType(n) => quote! { #n },
-                };
+                let kt = k.spec_type();
+                let vt = v.spec_type();
                 quote! { Map<#kt, #vt> }
             }
             ParamShape::OwnedBTreeSet(e) => {
-                let inner = match e {
-                    ParamElem::Primitive(t) => quote! { #t },
-                    ParamElem::UserType(n) => quote! { #n },
-                };
+                let inner = e.spec_type();
                 quote! { Set<#inner> }
             }
             ParamShape::OwnedMultiset(e) => {
-                let inner = match e {
-                    ParamElem::Primitive(t) => quote! { #t },
-                    ParamElem::UserType(n) => quote! { #n },
-                };
+                let inner = e.spec_type();
                 quote! { Multiset<#inner> }
             }
             ParamShape::RefUserType(n) | ParamShape::OwnedUserType(n) => quote! { #n },
             ParamShape::RefStr | ParamShape::OwnedString => {
-                // Spec view of a string is a `Seq<char>`; the engine
-                // recognises it identically to a slice of `char`.
                 quote! { Seq<char> }
             }
             ParamShape::MutRef(inner) => inner.spec_type(),
-            // Permission param: the spec-side value contracts project is
-            // the abstract memory state.
             ParamShape::Resource { value_ty, .. } => quote! { MemContents<#value_ty> },
-            // Handle param: quantifier lifting over raw handles isn't
-            // supported (there's nothing spec-meaningful to quantify);
-            // unit keeps the synthetic signature well-formed.
+            // Unit keeps the synthetic signature well-formed.
             ParamShape::ResourceHandle { .. } => quote! { () },
-            // Predicate param: there is no spec-side value type for a
-            // closure (its contract is reached via call_ensures, which the
-            // rewriter lowers before quantifier lifting sees it). Unit
-            // keeps synthetic signatures well-formed; a quantified clause
-            // that actually captures the pred outside the supported
-            // bounded forms will fail in exec_spec with its diagnostic.
+            // No spec value for a closure; unit keeps synthetic signatures well-formed.
             ParamShape::PredFn(_) => quote! { () },
-            // Iterator param: vstd's view type.
             ParamShape::IterState { elem, .. } => {
-                let inner = match elem {
-                    ParamElem::Primitive(t) => quote! { #t },
-                    ParamElem::UserType(n) => quote! { #n },
-                };
+                let inner = elem.spec_type();
                 quote! { (int, Seq<#inner>) }
             }
         }
     }
 }
 
-/// Name of the generated `User -> ExecUser` converter fn for a user type.
-pub fn to_exec_fn_name(user_ty: &Ident) -> Ident {
-    format_ident!("__vcheck_to_exec_{}", user_ty)
-}
-
-/// Strip a leading `Exec` from a name. Returns the original name if the
-/// stripped name corresponds to a user-defined type. Used by the classifier
-/// to recognise `&ExecPair` / `ExecPair` parameter types and route them
-/// through the user-type code paths (which sample `ExecPair`).
+/// Strip a leading `Exec` if the rest names a user type.
 pub fn strip_exec_prefix<'a>(name: &'a str, user_types: &HashSet<String>) -> Option<&'a str> {
     if let Some(rest) = name.strip_prefix("Exec") {
         if user_types.contains(rest) {
@@ -913,18 +644,13 @@ pub fn strip_exec_prefix<'a>(name: &'a str, user_types: &HashSet<String>) -> Opt
 }
 
 pub fn classify_param_elem(ty: &Type, user_types: &HashSet<String>) -> Result<ParamElem, Error> {
-    // Peel off `Type::Group` / `Type::Paren` for the same reason as
-    // `classify_param_type` above (macro-substitution hygiene wrappers).
+    // Peel macro-substitution hygiene wrappers.
     let ty = match ty {
         Type::Group(g) => g.elem.as_ref(),
         Type::Paren(p) => p.elem.as_ref(),
         _ => ty,
     };
-    // The unit type: one value, zero bytes. Primitive-shaped for element
-    // classification (the runtime provides `VcheckStrategy for ()` and
-    // `VcheckGen for ()`); enables ZST container instantiations such as
-    // `Vec<()>`, where maximum-length containers are O(1) memory -- the
-    // route to length-arithmetic boundary findings (append overflow).
+    // Unit enables ZST containers like `Vec<()>`, where max-length containers cost O(1) memory.
     if matches!(ty, Type::Tuple(t) if t.elems.is_empty()) {
         return Ok(ParamElem::Primitive(ty.clone()));
     }
@@ -935,7 +661,6 @@ pub fn classify_param_elem(ty: &Type, user_types: &HashSet<String>) -> Result<Pa
             if user_types.contains(&name) && matches!(seg.arguments, PathArguments::None) {
                 return Ok(ParamElem::UserType(seg.ident.clone()));
             }
-            // Recognise `ExecFoo` as the user's `Foo` for nested elements.
             if let Some(stripped) = strip_exec_prefix(&name, user_types) {
                 if matches!(seg.arguments, PathArguments::None) {
                     return Ok(ParamElem::UserType(Ident::new(stripped, seg.ident.span())));
@@ -944,13 +669,7 @@ pub fn classify_param_elem(ty: &Type, user_types: &HashSet<String>) -> Result<Pa
             if is_primitive_like(&name) {
                 return Ok(ParamElem::Primitive(ty.clone()));
             }
-            // A capitalized single-segment name we don't recognise is treated
-            // as an EXTERNAL user type: one defined (and `#[vcheck_provide]`'d) in
-            // another module/file. We don't need its definition here -- the
-            // generated strategy uses `<Name as VcheckStrategy>` and the
-            // converter uses `<Name as ToExecModel>`, both resolved by trait
-            // lookup across files. If the type was never provided, the
-            // `on_unimplemented` diagnostic fires at the harness.
+            // Unknown capitalized name: external user type, resolved by trait lookup across files.
             if matches!(seg.arguments, PathArguments::None)
                 && name.chars().next().is_some_and(|c| c.is_uppercase())
             {
@@ -964,18 +683,7 @@ pub fn classify_param_elem(ty: &Type, user_types: &HashSet<String>) -> Result<Pa
     ))
 }
 
-/// Classify the `Err` element of a *returned* `Result<T, E>` (B3).
-///
-/// Unlike a param element, the error payload of a returned Result is never
-/// sampled and never compared by value -- the harness only observes the
-/// variant (`ret is Err`). So when `E` is an opaque std error type that
-/// `classify_param_elem` can't map (e.g. `core::num::TryFromIntError`, a
-/// multi-segment path), we fall back to treating it as a primitive-shaped
-/// placeholder rather than rejecting the whole `#[vcheck]`. The placeholder is
-/// only ever reachable through `ReturnShape::OwnedResult(_, _)` match arms,
-/// which ignore the error element, so no error-typed value is generated or
-/// compared. (Specs that actually inspect `ret->Err_0` should give `E` a
-/// classifiable type.)
+/// Lenient `Err` element of a returned `Result`: the payload is never sampled or compared, only the variant.
 pub fn classify_return_result_err_elem(ty: &Type, user_types: &HashSet<String>) -> ParamElem {
     match classify_param_elem(ty, user_types) {
         Ok(elem) => elem,
@@ -990,13 +698,8 @@ pub fn classify_return_result_err_elem(ty: &Type, user_types: &HashSet<String>) 
     }
 }
 
-/// If `ty` is a `Tracked<..>` wrapper over a `PointsTo<V>` permission
-/// (directly, `&PointsTo<V>`, or `&mut PointsTo<V>`; the `PointsTo` path may
-/// be module-qualified, e.g. `simple_pptr::PointsTo<V>`), return the value
-/// type `V` and the borrow mode. 
+/// `Tracked<PointsTo<V>>` (optionally `&`/`&mut`, any module path) to `(V, mode)`.
 pub fn tracked_points_to_resource(ty: &Type) -> Option<(Type, ResourceMode)> {
-    // Outer `Tracked<X>` (last path segment; tolerate `vstd::prelude::`
-    // qualification), with exactly one angle-bracketed type argument.
     let tp = match ty {
         Type::Path(tp) if tp.qself.is_none() => tp,
         _ => return None,
@@ -1012,7 +715,6 @@ pub fn tracked_points_to_resource(ty: &Type) -> Option<(Type, ResourceMode)> {
         },
         _ => return None,
     };
-    // Peel an optional reference to get the borrow mode.
     let (perm_ty, mode) = match inner {
         Type::Reference(r) => (
             r.elem.as_ref(),
@@ -1024,7 +726,6 @@ pub fn tracked_points_to_resource(ty: &Type) -> Option<(Type, ResourceMode)> {
         ),
         other => (other, ResourceMode::Owned),
     };
-    // The permission must be a `PointsTo<V>` (any module qualification).
     let ptp = match perm_ty {
         Type::Path(ptp) if ptp.qself.is_none() => ptp,
         _ => return None,
@@ -1042,7 +743,6 @@ pub fn tracked_points_to_resource(ty: &Type) -> Option<(Type, ResourceMode)> {
     }
 }
 
-/// If `ty` is a `PPtr<V>` handle (any module qualification), return `V`.
 pub fn pptr_handle_value_ty(ty: &Type) -> Option<Type> {
     let tp = match ty {
         Type::Path(tp) if tp.qself.is_none() => tp,
@@ -1061,10 +761,7 @@ pub fn pptr_handle_value_ty(ty: &Type) -> Option<Type> {
     }
 }
 
-/// If `pat` is the Verus permission-unwrapping pattern `Tracked(name)`,
-/// return `name`. `#[vcheck]` fns take permissions as
-/// `Tracked(perm): Tracked<&PointsTo<V>>`, so the contract-visible ident
-/// lives one level inside the tuple-struct pattern.
+/// Inner ident of the Verus `Tracked(name)` permission pattern.
 pub fn tracked_pat_inner_ident(pat: &Pat) -> Option<Ident> {
     if let Pat::TupleStruct(ts) = pat {
         if ts
@@ -1083,7 +780,6 @@ pub fn tracked_pat_inner_ident(pat: &Pat) -> Option<Ident> {
     None
 }
 
-/// Naming conventions for the resource harness bindings.
 pub fn resource_model_ident(perm: &Ident) -> Ident {
     format_ident!("__vcheck_model_{}", perm)
 }
@@ -1094,10 +790,7 @@ pub fn resource_post_model_ident(perm: &Ident) -> Ident {
     format_ident!("__vcheck_post_model_{}", perm)
 }
 
-/// Recognize `impl Fn(&T) -> bool` and return the classified `T`.
-/// Returns `None` if the impl-trait isn't that exact shape (so the caller
-/// can emit its diagnostic), `Some(Err(..))` if the shape matches but `T`
-/// itself doesn't classify as a supported element.
+/// `impl Fn(&T) -> bool` to classified `T`; `None` if not that shape, `Some(Err)` if `T` is unsupported.
 pub fn pred_fn_elem(
     it: &verus_syn::TypeImplTrait,
     user_types: &HashSet<String>,
@@ -1111,7 +804,6 @@ pub fn pred_fn_elem(
             let verus_syn::PathArguments::Parenthesized(pargs) = &seg.arguments else {
                 continue;
             };
-            // Exactly one argument, of shape `&T`.
             if pargs.inputs.len() != 1 {
                 continue;
             }
@@ -1121,7 +813,6 @@ pub fn pred_fn_elem(
             if arg_ref.mutability.is_some() {
                 continue;
             }
-            // Return type must be `bool`.
             let verus_syn::ReturnType::Type(_, _, _, out_ty) = &pargs.output else {
                 continue;
             };
@@ -1141,18 +832,12 @@ pub fn pred_fn_elem(
 }
 
 pub fn classify_param_type(ty: &Type, user_types: &HashSet<String>) -> Result<ParamShape, Error> {
-    // Peel off `Type::Group` (macro-substitution hygiene wrappers) and
-    // `Type::Paren` (parenthesized types) so a macro-expanded `$uN`
-    // primitive like `u8` reaches the inner match arms as a plain
-    // `Type::Path`. Without this, `verus!` items inside a `macro_rules!`
-    // (e.g. `std_specs::num::num_specs!`) reject every `#[vcheck]`
-    // marker with "unsupported parameter type".
+    // Peel hygiene wrappers so macro-expanded `$uN` types (e.g. in `num_specs!`) classify.
     let ty = match ty {
         Type::Group(g) => g.elem.as_ref(),
         Type::Paren(p) => p.elem.as_ref(),
         _ => ty,
     };
-    // Linear-permission params
     if let Some((value_ty, mode)) = tracked_points_to_resource(ty) {
         return Ok(ParamShape::Resource {
             value_ty: Box::new(value_ty),
@@ -1167,10 +852,7 @@ pub fn classify_param_type(ty: &Type, user_types: &HashSet<String>) -> Result<Pa
             tier: ResourceTier::Pptr,
         });
     }
-    // Raw pointer handle (`*mut V` / `*const V`), the `raw_ptr` tier.
-    // Raw-pointer params were previously rejected outright ("unsupported
-    // parameter type"), so treating them as resource handles is strictly
-    // additive; an unpaired one gets the pairing diagnostic instead.
+    // Raw pointer handle, the `raw_ptr` tier; unpaired ones get the pairing diagnostic.
     if let Type::Ptr(type_ptr) = ty {
         return Ok(ParamShape::ResourceHandle {
             value_ty: Box::new((*type_ptr.elem).clone()),
@@ -1178,24 +860,15 @@ pub fn classify_param_type(ty: &Type, user_types: &HashSet<String>) -> Result<Pa
         });
     }
     match ty {
-        // The unit type -- a bare `x: ()` param, arising when a generic
-        // element param (`x: T`) is instantiated at `#[vcheck(T = ())]` for
-        // ZST length-boundary testing (`Vec::push` / `insert` growth
-        // specs). One value, no bytes; sampled by the `()` strategy like
-        // any other primitive. Mirrors the unit arm in
-        // `classify_param_elem`.
+        // Bare `()` from `#[vcheck(T = ())]` for ZST length-boundary testing.
         Type::Tuple(t) if t.elems.is_empty() => {
             return Ok(ParamShape::Primitive(ty.clone()));
         }
-        // `[E; N]` by value.
         Type::Array(arr) => {
             let elem = classify_param_elem(&arr.elem, user_types)?;
             return Ok(ParamShape::OwnedArray(elem, arr.len.clone()));
         }
-        // `impl Fn(&T) -> bool` -- predicate parameter. Recognized shape is
-        // exactly a unary borrowed argument returning `bool`; anything else
-        // (FnMut/FnOnce, multi-arg, non-bool return, owned arg) keeps the
-        // unsupported-parameter diagnostic below.
+        // Only a unary borrowed arg returning `bool`; other Fn shapes fall to the unsupported diagnostic.
         Type::ImplTrait(it) => {
             if let Some(elem) = pred_fn_elem(it, user_types) {
                 return Ok(ParamShape::PredFn(elem?));
@@ -1209,34 +882,19 @@ pub fn classify_param_type(ty: &Type, user_types: &HashSet<String>) -> Result<Pa
         }
         Type::Reference(type_ref) => {
             let is_mut = type_ref.mutability.is_some();
-            // `&mut [E]`: structurally vcheck can't easily diff slice elements
-            // because the call could return a sub-slice mutated in place
-            // and we have no way to compute "what was". Reject with a
-            // clean diagnostic.
             if is_mut {
                 if let Type::Slice(slice) = type_ref.elem.as_ref() {
-                    // `&mut [E]`: sample as `Vec<E>` and pass via
-                    // `.as_mut_slice()` at the call site. Contracts that
-                    // read `old(s)@` / `s@` resolve to the pre/post
-                    // deep_view of the underlying Vec.
                     let elem = classify_param_elem(&slice.elem, user_types)?;
                     return Ok(ParamShape::MutRef(Box::new(ParamShape::Slice(elem))));
                 }
                 if let Type::Array(arr) = type_ref.elem.as_ref() {
-                    // `&mut [E; N]`: sample a `Vec<E>` of length N,
-                    // materialize as a mutable `[E; N]` local, and pass
-                    // `&mut local` at the call site.
                     let elem = classify_param_elem(&arr.elem, user_types)?;
                     return Ok(ParamShape::MutRef(Box::new(ParamShape::OwnedArray(
                         elem,
                         arr.len.clone(),
                     ))));
                 }
-                // Iterator params: `&mut slice::Iter<'a,T>` /
-                // `&mut hash_set::Iter<'a,T>` / `&mut Keys<'a,K,V>`.
-                // Recognized by the path's last segment; a bare `Iter`
-                // (single-segment import) defaults to the slice iterator --
-                // qualify the path (`hash_set::Iter<..>`) for set iterators.
+                // A bare `Iter` defaults to the slice iterator; qualify it for set iterators.
                 if let Type::Path(tp) = type_ref.elem.as_ref() {
                     if tp.qself.is_none() && !tp.path.segments.is_empty() {
                         let seg = tp.path.segments.last().unwrap();
@@ -1296,18 +954,10 @@ Pass the data by `&mut String` so the harness can snapshot it.",
                         }
                     }
                 }
-                // Recurse on the inner without the `mut` to get the inner
-                // shape, then wrap in MutRef. We synthesize a non-mut
-                // reference type wrapper so the inner classification
-                // doesn't itself need to know about mutability -- except
-                // we don't actually want a reference wrap, we want the
-                // OWNED form. For `&mut Vec<T>`, the harness samples a
-                // `Vec<T>` and passes `&mut <id>`. So drop the reference
-                // and reclassify the inner as the owned shape.
+                // `&mut T` samples the owned `T` and passes `&mut <id>`.
                 let inner_owned: Type = (*type_ref.elem).clone();
                 let inner_shape = classify_param_type(&inner_owned, user_types)?;
-                // Disallow nested mut-refs and other forms that don't
-                // round-trip via clone+snapshot.
+                // Only shapes that round-trip via clone+snapshot.
                 match &inner_shape {
                     ParamShape::OwnedVec(_)
                     | ParamShape::OwnedVecDeque(_)
@@ -1320,10 +970,6 @@ Pass the data by `&mut String` so the harness can snapshot it.",
                     | ParamShape::OwnedResult(_, _)
                     | ParamShape::OwnedUserType(_)
                     | ParamShape::Primitive(_)
-                    // Slice & OwnedArray fall through here from the
-                    // direct-match arms above. They're already wrapped
-                    // by then, but accept them here too in case future
-                    // call paths recurse.
                     | ParamShape::Slice(_)
                     | ParamShape::OwnedArray(_, _) => {}
                     _ => {
@@ -1337,18 +983,15 @@ here doesn't fit; pass an owned form instead.",
                 }
                 return Ok(ParamShape::MutRef(Box::new(inner_shape)));
             }
-            // `&[E]`
             if let Type::Slice(slice) = type_ref.elem.as_ref() {
                 let elem = classify_param_elem(&slice.elem, user_types)?;
                 return Ok(ParamShape::Slice(elem));
             }
-            // `&[E; N]` -- fixed-size array reference.
             if let Type::Array(arr) = type_ref.elem.as_ref() {
                 let elem = classify_param_elem(&arr.elem, user_types)?;
                 return Ok(ParamShape::RefArray(elem, arr.len.clone()));
             }
-            // `&str` -- string slice. Classify here BEFORE the user-type
-            // path, since `str` isn't a user type and isn't capitalized.
+            // Before the user-type path, since `str` isn't capitalized.
             if let Type::Path(tp) = type_ref.elem.as_ref() {
                 if tp.qself.is_none() && tp.path.segments.len() == 1 {
                     let seg = &tp.path.segments[0];
@@ -1358,16 +1001,7 @@ here doesn't fit; pass an owned form instead.",
                     }
                 }
             }
-            // `&Primitive` (e.g. `&u32`, `&i64`, `&bool`, `&char`). The
-            // harness samples the primitive by value and a pre-call
-            // `let bound: &T = &harness;` ref-binding ensures the call
-            // sees a stable address. Excludes `&String` (handled below
-            // by the user-type fallthrough), since `String` requires
-            // its own sampling path.
-            //
-            // Peel `Type::Group`/`Type::Paren` off the inner so a
-            // macro-substituted `&$uN` (which arrives as
-            // `&Group(Path(u8))`) is recognized.
+            // `&String` falls through to its own sampling path.
             {
                 let inner = match type_ref.elem.as_ref() {
                     Type::Group(g) => g.elem.as_ref(),
@@ -1380,32 +1014,17 @@ here doesn't fit; pass an owned form instead.",
                         let name = seg.ident.to_string();
                         if matches!(seg.arguments, PathArguments::None)
                             && is_primitive_like(&name)
-                            // `String` lives in `is_primitive_like` but
-                            // sampling it as `RefPrimitive` would skip the
-                            // dedicated `OwnedString` machinery. Keep
-                            // `&String` falling through to the user-type
-                            // path, which currently rejects it with a clean
-                            // diagnostic.
                             && name != "String"
-                            // `nat`/`int`/`real` are spec-only types -- they're
-                            // in `is_primitive_like` so spec-level use sites
-                            // accept them, but the harness can't sample
-                            // them as values. Skip.
+                            // Spec-only types cannot be sampled.
                             && name != "nat"
                             && name != "int"
                             && name != "real"
                         {
-                            // Use the peeled `inner` so the carried `Type`
-                            // is the canonical primitive (rather than the
-                            // hygiene-wrapped form).
                             return Ok(ParamShape::RefPrimitive(inner.clone()));
                         }
                     }
                 }
             }
-            // `&OpaqueType` where the opaque type has a `VcheckConcretize` impl
-            // (registered via `#[vcheck_view]`). Sampled + injected like the
-            // owned form; the harness always passes a borrow anyway.
             if let Type::Path(tp) = type_ref.elem.as_ref() {
                 if tp.qself.is_none() && tp.path.segments.len() == 1 {
                     let seg = &tp.path.segments[0];
@@ -1415,7 +1034,6 @@ here doesn't fit; pass an owned form instead.",
                     }
                 }
             }
-            // `&UserType` or `&ExecUserType` (no generic args).
             if let Type::Path(tp) = type_ref.elem.as_ref() {
                 if tp.qself.is_none() && tp.path.segments.len() == 1 {
                     let seg = &tp.path.segments[0];
@@ -1433,8 +1051,7 @@ here doesn't fit; pass an owned form instead.",
                     }
                 }
             }
-            // A capitalized single-segment ref type that we don't recognise
-            // is most likely a user-defined type living in another module.
+            // Likely a user type from another module.
             if let Type::Path(tp) = type_ref.elem.as_ref() {
                 if tp.qself.is_none() && tp.path.segments.len() == 1 {
                     let seg = &tp.path.segments[0];
@@ -1467,106 +1084,23 @@ here doesn't fit; pass an owned form instead.",
             let seg = tp.path.segments.last().unwrap();
             let name = seg.ident.to_string();
             let is_single_seg = tp.path.segments.len() == 1;
+            if let Some(container) = Container::recognize(ty, seg)? {
+                let elem = |t: &Type| classify_param_elem(t, user_types);
+                return Ok(match container {
+                    Container::Vec(t) => ParamShape::OwnedVec(elem(t)?),
+                    Container::VecDeque(t) => ParamShape::OwnedVecDeque(elem(t)?),
+                    Container::Option(t) => ParamShape::OwnedOption(elem(t)?),
+                    Container::Result(t, e) => ParamShape::OwnedResult(elem(t)?, elem(e)?),
+                    Container::HashMap(k, v) => ParamShape::OwnedHashMap(elem(k)?, elem(v)?),
+                    Container::HashSet(t) => ParamShape::OwnedHashSet(elem(t)?),
+                    Container::BTreeMap(k, v) => ParamShape::OwnedBTreeMap(elem(k)?, elem(v)?),
+                    Container::BTreeSet(t) => ParamShape::OwnedBTreeSet(elem(t)?),
+                    Container::Multiset(t) => ParamShape::OwnedMultiset(elem(t)?),
+                });
+            }
             match name.as_str() {
-                "Vec" => {
-                    let inner = first_type_arg(&seg.arguments).ok_or_else(|| {
-                        Error::new_spanned(ty, "verus_spec_check: expected Vec<T> with a type argument")
-                    })?;
-                    Ok(ParamShape::OwnedVec(classify_param_elem(
-                        inner, user_types,
-                    )?))
-                }
-                "VecDeque" => {
-                    let inner = first_type_arg(&seg.arguments).ok_or_else(|| {
-                        Error::new_spanned(
-                            ty,
-                            "verus_spec_check: expected VecDeque<T> with a type argument",
-                        )
-                    })?;
-                    Ok(ParamShape::OwnedVecDeque(classify_param_elem(
-                        inner, user_types,
-                    )?))
-                }
-                "Option" => {
-                    let inner = first_type_arg(&seg.arguments).ok_or_else(|| {
-                        Error::new_spanned(ty, "verus_spec_check: expected Option<T> with a type argument")
-                    })?;
-                    Ok(ParamShape::OwnedOption(classify_param_elem(
-                        inner, user_types,
-                    )?))
-                }
-                "Result" => {
-                    let (t, e) = first_two_type_args(&seg.arguments).ok_or_else(|| {
-                        Error::new_spanned(
-                            ty,
-                            "verus_spec_check: expected Result<T, E> with two type arguments",
-                        )
-                    })?;
-                    Ok(ParamShape::OwnedResult(
-                        classify_param_elem(t, user_types)?,
-                        classify_param_elem(e, user_types)?,
-                    ))
-                }
-                "HashMap" => {
-                    let (k, v) = first_two_type_args(&seg.arguments).ok_or_else(|| {
-                        Error::new_spanned(
-                            ty,
-                            "verus_spec_check: expected HashMap<K, V> with two type arguments",
-                        )
-                    })?;
-                    Ok(ParamShape::OwnedHashMap(
-                        classify_param_elem(k, user_types)?,
-                        classify_param_elem(v, user_types)?,
-                    ))
-                }
-                "HashSet" => {
-                    let inner = first_type_arg(&seg.arguments).ok_or_else(|| {
-                        Error::new_spanned(
-                            ty,
-                            "verus_spec_check: expected HashSet<T> with a type argument",
-                        )
-                    })?;
-                    Ok(ParamShape::OwnedHashSet(classify_param_elem(
-                        inner, user_types,
-                    )?))
-                }
-                "BTreeMap" => {
-                    let (k, v) = first_two_type_args(&seg.arguments).ok_or_else(|| {
-                        Error::new_spanned(
-                            ty,
-                            "verus_spec_check: expected BTreeMap<K, V> with two type arguments",
-                        )
-                    })?;
-                    Ok(ParamShape::OwnedBTreeMap(
-                        classify_param_elem(k, user_types)?,
-                        classify_param_elem(v, user_types)?,
-                    ))
-                }
-                "BTreeSet" => {
-                    let inner = first_type_arg(&seg.arguments).ok_or_else(|| {
-                        Error::new_spanned(
-                            ty,
-                            "verus_spec_check: expected BTreeSet<T> with a type argument",
-                        )
-                    })?;
-                    Ok(ParamShape::OwnedBTreeSet(classify_param_elem(
-                        inner, user_types,
-                    )?))
-                }
-                "Multiset" => {
-                    let inner = first_type_arg(&seg.arguments).ok_or_else(|| {
-                        Error::new_spanned(
-                            ty,
-                            "verus_spec_check: expected Multiset<T> with a type argument",
-                        )
-                    })?;
-                    Ok(ParamShape::OwnedMultiset(classify_param_elem(
-                        inner, user_types,
-                    )?))
-                }
                 "String" if is_single_seg => Ok(ParamShape::OwnedString),
                 _ => {
-                    // Opaque `VcheckConcretize` type (registered via `#[vcheck_view]`).
                     if is_single_seg
                         && is_concretize_type(&name)
                         && matches!(seg.arguments, PathArguments::None)
@@ -1609,6 +1143,57 @@ here doesn't fit; pass an owned form instead.",
             "verus_spec_check: unsupported parameter type.",
         )),
     }
+}
+
+/// A std/vstd container recognized by its last path segment, with its type arguments.
+pub enum Container<'a> {
+    Vec(&'a Type),
+    VecDeque(&'a Type),
+    Option(&'a Type),
+    Result(&'a Type, &'a Type),
+    HashMap(&'a Type, &'a Type),
+    HashSet(&'a Type),
+    BTreeMap(&'a Type, &'a Type),
+    BTreeSet(&'a Type),
+    Multiset(&'a Type),
+}
+
+impl<'a> Container<'a> {
+    /// `None` for non-containers; an error when a container lacks its type arguments.
+    pub fn recognize(ty: &Type, seg: &'a verus_syn::PathSegment) -> Result<Option<Self>, Error> {
+        let name = seg.ident.to_string();
+        let one = |make: fn(&'a Type) -> Self| {
+            first_type_arg(&seg.arguments).map(make).ok_or_else(|| {
+                Error::new_spanned(ty, format!("verus_spec_check: expected {name}<T> with a type argument"))
+            })
+        };
+        let two = |make: fn(&'a Type, &'a Type) -> Self| {
+            first_two_type_args(&seg.arguments)
+                .map(|(a, b)| make(a, b))
+                .ok_or_else(|| {
+                    Error::new_spanned(
+                        ty,
+                        format!("verus_spec_check: expected {name}<_, _> with two type arguments"),
+                    )
+                })
+        };
+        Ok(Some(match name.as_str() {
+            "Vec" => one(Container::Vec)?,
+            "VecDeque" => one(Container::VecDeque)?,
+            "Option" => one(Container::Option)?,
+            "Result" => two(Container::Result)?,
+            "HashMap" => two(Container::HashMap)?,
+            "HashSet" => one(Container::HashSet)?,
+            "BTreeMap" => two(Container::BTreeMap)?,
+            "BTreeSet" => one(Container::BTreeSet)?,
+            "Multiset" => one(Container::Multiset)?,
+            _ => return Ok(None),
+        }))
+    }
+}
+
+fn is_ordering(ty: &Type) -> bool {
+    matches!(ty, Type::Path(tp) if tp.path.segments.last().is_some_and(|s| s.ident == "Ordering"))
 }
 
 pub fn first_type_arg(args: &PathArguments) -> Option<&Type> {
@@ -1655,16 +1240,10 @@ pub fn is_primitive_like(name: &str) -> bool {
             | "f32"
             | "f64"
             | "String"
-            // Verus spec integer types -- `nat` (non-negative ghost) and
-            // `int` (unbounded ghost). At vcheck time we lower them to runtime
-            // counterparts (u64 / i128) so contracts written in spec
-            // arithmetic compile.
+            // Spec integers, lowered to runtime u64/i128 in contracts.
             | "nat"
             | "int"
-            // Verus spec real type (unbounded ghost rational/real). Like
-            // `int`/`nat`, it's spec-only: accepted at contract use sites
-            // (lowered to `::verus_spec_check::__vcheck_real::*` / `SpecReal`), but never
-            // sampled as an exec parameter.
+            // Spec-only, never sampled as a parameter.
             | "real"
     )
 }
@@ -1674,76 +1253,32 @@ pub enum ReturnShape {
     Unit,
     Primitive,
     OwnedVec(ParamElem),
-    /// `VecDeque<T>` returned by value (e.g. `VecDeque::split_off`). Its
-    /// view is `Seq<T>`; deep-view lowering materializes a contiguous `Vec`
-    /// via `::verus_spec_check::__vcheck_vecdeque_slice`.
     OwnedVecDeque(ParamElem),
-    /// `[T; N]` returned by value. The const length is retained for
-    /// symmetry with `OwnedArray` on the param side; current emission only
-    /// reads the element shape.
-    #[allow(dead_code)]
-    OwnedArray(ParamElem, Expr),
+    OwnedArray(ParamElem),
     OwnedOption(ParamElem),
-    /// `Result<T, E>` returned by value.
     OwnedResult(ParamElem, ParamElem),
     OwnedHashMap,
     OwnedHashSet,
     OwnedBTreeMap,
     OwnedBTreeSet,
     OwnedMultiset,
-    /// Opaque `VcheckConcretize` type returned by value (e.g. `UBig`). The
-    /// harness holds the real result; contract `view(ret)` calls lower to
-    /// `ret.vcheck_realize()`.
+    /// Opaque `VcheckConcretize` return; `view(ret)` lowers to `ret.vcheck_realize()`.
     OpaqueConcretize(Ident),
     OwnedUserType(Ident),
-    /// `&T` where `T: Copy` (or known primitive). The harness adapts by
-    /// dereferencing the result before checking the contract.
     RefPrimitive(Type),
-    /// `&[T]`. The harness passes the borrowed slice through for
-    /// `deep_view` purposes.
     RefSlice(ParamElem),
-    /// `&mut [T]`. The harness snapshots the referent into an owned `Vec<T>`
-    /// immediately after the call so the source mutable borrow can end before
-    /// post-state parameters and advisory probes are evaluated.
+    /// `&mut [T]`, snapshotted into a `Vec<T>` right after the call so the borrow ends early.
     MutRefSlice(ParamElem),
-    /// `&[T; N]`. Same engine treatment as `RefSlice`. The const length is
-    /// retained on the variant for symmetry with `OwnedArray` and so future
-    /// emission paths (e.g. fixed-length contract folding) can read it.
-    #[allow(dead_code)]
-    RefArray(ParamElem, Expr),
-    /// `&mut [T; N]`, snapshotted like `MutRefSlice` after the call.
-    #[allow(dead_code)]
-    MutRefArray(ParamElem, Expr),
-    /// `&UserType`. Same engine treatment as `OwnedUserType` once
-    /// dereferenced.
+    RefArray(ParamElem),
+    MutRefArray(ParamElem),
     RefUserType(Ident),
-    /// `&str`. Lowered to `Seq<char>` for contract evaluation.
     RefStr,
-    /// `String`. Same as `RefStr` for contract purposes; harness binds the
-    /// returned `String` and converts to chars on demand.
     OwnedString,
-    /// `core::cmp::Ordering` returned by value. The harness compares against
-    /// `Ordering` constants via `PartialEq` (which `Ordering` derives).
-    /// Recognized regardless of the path qualifier (`Ordering` / `cmp::Ordering`
-    /// / `core::cmp::Ordering` / `std::cmp::Ordering`) so contracts can use
-    /// the common forms.
+    /// `Ordering` under any path prefix, compared via `PartialEq`.
     OwnedOrdering,
-    /// `Option<core::cmp::Ordering>` returned by value (the `partial_cmp`
-    /// shape). Like `OwnedOrdering`, contracts compare it directly against
-    /// `Some(Ordering::Less)` / `None` via the derived `PartialEq`; it is
-    /// never sampled, so `Ordering` needs no `ParamElem` entry.
+    /// `Option<Ordering>` (`partial_cmp`), compared directly, never sampled.
     OwnedOptionOrdering,
-    /// A 2-tuple `(A, B)` returned by value. Each element has its own
-    /// `ReturnShape` (boxed for size). Contracts access `.0` / `.1` and
-    /// the harness emits `let ret = call(); let __ret_0 = ret.0; ...`
-    /// to project for `deep_view` evaluation.
-    ///
-    /// Limitation: only 2-tuples are supported in this initial round
-    /// because the most common use case (`<[T]>::split_at` etc.) is
-    /// 2-tuple. Larger arities are rejected with a clean diagnostic.
-    /// Field reads happen via match destructuring elsewhere; the dead-
-    /// code lint can't see through that pattern, so suppress it.
-    #[allow(dead_code)]
+    /// 2-tuple return; larger arities are rejected.
     Tuple2(Box<ReturnShape>, Box<ReturnShape>),
 }
 
@@ -1756,10 +1291,7 @@ pub fn classify_return(
         ReturnType::Default => return Ok(ReturnShape::Unit),
         ReturnType::Type(_, _, _, ty) => ty,
     };
-    // Substitute `Self` (capital-S identifier or `Self::...` path) with the
-    // concrete impl's Self type before classification. This is what lets a
-    // method written as `fn make() -> Self` be sampled and converted as the
-    // user type.
+    // Substitute `Self` so `fn make() -> Self` classifies as the user type.
     let mut owner;
     let ty_ref: &Type = if let Some(self_ty) = self_ty_for_method {
         owner = (**ty).clone();
@@ -1768,23 +1300,18 @@ pub fn classify_return(
     } else {
         ty.as_ref()
     };
-    // Peel off `Type::Group` (macro-substitution hygiene) and `Type::Paren`
-    // (parenthesized) wrappers so a macro-expanded `$uN` return like `u8`
-    // reaches the inner match arms as a plain `Type::Path`. Same fix as in
-    // `classify_param_type` / `classify_param_elem`.
+    // Peel hygiene wrappers so macro-expanded `$uN` returns classify.
     let ty_ref: &Type = match ty_ref {
         Type::Group(g) => g.elem.as_ref(),
         Type::Paren(p) => p.elem.as_ref(),
         _ => ty_ref,
     };
     match ty_ref {
-        // `[E; N]` by value.
         Type::Array(arr) => {
             let elem = classify_param_elem(&arr.elem, user_types)?;
-            return Ok(ReturnShape::OwnedArray(elem, arr.len.clone()));
+            return Ok(ReturnShape::OwnedArray(elem));
         }
         Type::Reference(type_ref) => {
-            // `&[T]`
             if let Type::Slice(slice) = type_ref.elem.as_ref() {
                 let elem = classify_param_elem(&slice.elem, user_types)?;
                 return Ok(if type_ref.mutability.is_some() {
@@ -1793,16 +1320,14 @@ pub fn classify_return(
                     ReturnShape::RefSlice(elem)
                 });
             }
-            // `&[T; N]`
             if let Type::Array(arr) = type_ref.elem.as_ref() {
                 let elem = classify_param_elem(&arr.elem, user_types)?;
                 return Ok(if type_ref.mutability.is_some() {
-                    ReturnShape::MutRefArray(elem, arr.len.clone())
+                    ReturnShape::MutRefArray(elem)
                 } else {
-                    ReturnShape::RefArray(elem, arr.len.clone())
+                    ReturnShape::RefArray(elem)
                 });
             }
-            // `&str`
             if let Type::Path(tp) = type_ref.elem.as_ref() {
                 if tp.qself.is_none() && tp.path.segments.len() == 1 {
                     let seg = &tp.path.segments[0];
@@ -1812,7 +1337,6 @@ pub fn classify_return(
                     }
                 }
             }
-            // `&Path`
             if let Type::Path(tp) = type_ref.elem.as_ref() {
                 if tp.qself.is_none() && tp.path.segments.len() == 1 {
                     let seg = &tp.path.segments[0];
@@ -1835,82 +1359,33 @@ pub fn classify_return(
             ))
         }
         Type::Path(tp) if tp.qself.is_none() && !tp.path.segments.is_empty() => {
-            // Use the LAST segment as the type's name. This lets us handle
-            // both bare `Vec<T>` and qualified `alloc::vec::Vec<T>` /
-            // `std::collections::HashMap<K, V>` / etc. -- common in vstd code.
+            // Last segment, so qualified `alloc::vec::Vec<T>` etc. also match.
             let seg = tp.path.segments.last().unwrap();
             let name = seg.ident.to_string();
-            // Single-segment paths can be user types; multi-segment paths
-            // can't (we'd need full path resolution to map them).
+            // Multi-segment paths would need resolution to be user types.
             let is_single_seg = tp.path.segments.len() == 1;
-            match name.as_str() {
-                "Vec" => {
-                    let inner = first_type_arg(&seg.arguments).ok_or_else(|| {
-                        Error::new_spanned(ty, "verus_spec_check: expected Vec<T> in return type")
-                    })?;
-                    Ok(ReturnShape::OwnedVec(classify_param_elem(
-                        inner, user_types,
-                    )?))
-                }
-                "VecDeque" => {
-                    let inner = first_type_arg(&seg.arguments).ok_or_else(|| {
-                        Error::new_spanned(ty, "verus_spec_check: expected VecDeque<T> in return type")
-                    })?;
-                    Ok(ReturnShape::OwnedVecDeque(classify_param_elem(
-                        inner, user_types,
-                    )?))
-                }
-                "Option" => {
-                    let inner = first_type_arg(&seg.arguments).ok_or_else(|| {
-                        Error::new_spanned(ty, "verus_spec_check: expected Option<T> in return type")
-                    })?;
-                    // `Option<Ordering>` (the `partial_cmp` return): `Ordering`
-                    // is not a `ParamElem` (it's never sampled), but as a
-                    // return it needs no deep-view -- contracts compare it
-                    // directly against `Some(Ordering::Less)` etc. via the
-                    // derived `PartialEq`. Recognized by last path segment
-                    // like the bare `Ordering` arm below.
-                    if let Type::Path(inner_tp) = inner {
-                        if inner_tp
-                            .path
-                            .segments
-                            .last()
-                            .is_some_and(|s| s.ident == "Ordering")
-                        {
-                            return Ok(ReturnShape::OwnedOptionOrdering);
-                        }
+            if let Some(container) = Container::recognize(ty, seg)? {
+                let elem = |t: &Type| classify_param_elem(t, user_types);
+                return Ok(match container {
+                    Container::Vec(t) => ReturnShape::OwnedVec(elem(t)?),
+                    Container::VecDeque(t) => ReturnShape::OwnedVecDeque(elem(t)?),
+                    // `Ordering` is not a `ParamElem` but needs no deep-view as a return.
+                    Container::Option(t) if is_ordering(t) => ReturnShape::OwnedOptionOrdering,
+                    Container::Option(t) => ReturnShape::OwnedOption(elem(t)?),
+                    // `Err` payload is never generated or compared, so classify it leniently.
+                    Container::Result(t, e) => {
+                        ReturnShape::OwnedResult(elem(t)?, classify_return_result_err_elem(e, user_types))
                     }
-                    Ok(ReturnShape::OwnedOption(classify_param_elem(
-                        inner, user_types,
-                    )?))
-                }
-                "Result" => {
-                    let (t, e) = first_two_type_args(&seg.arguments).ok_or_else(|| {
-                        Error::new_spanned(ty, "verus_spec_check: expected Result<T, E> in return type")
-                    })?;
-                    // B3: the `Ok` element must classify normally (its value is
-                    // commonly extracted/compared via `ret->Ok_0`), but the
-                    // `Err` element of a *returned* Result is only ever observed
-                    // through its variant (`ret is Err`) -- the harness never
-                    // generates it and never compares its payload. So an opaque
-                    // std error type (e.g. `core::num::TryFromIntError`) is
-                    // acceptable there: classify it leniently rather than
-                    // rejecting the whole spec.
-                    Ok(ReturnShape::OwnedResult(
-                        classify_param_elem(t, user_types)?,
-                        classify_return_result_err_elem(e, user_types),
-                    ))
-                }
-                "HashMap" => Ok(ReturnShape::OwnedHashMap),
-                "HashSet" => Ok(ReturnShape::OwnedHashSet),
-                "BTreeMap" => Ok(ReturnShape::OwnedBTreeMap),
-                "BTreeSet" => Ok(ReturnShape::OwnedBTreeSet),
-                "Multiset" => Ok(ReturnShape::OwnedMultiset),
+                    Container::HashMap(..) => ReturnShape::OwnedHashMap,
+                    Container::HashSet(_) => ReturnShape::OwnedHashSet,
+                    Container::BTreeMap(..) => ReturnShape::OwnedBTreeMap,
+                    Container::BTreeSet(_) => ReturnShape::OwnedBTreeSet,
+                    Container::Multiset(_) => ReturnShape::OwnedMultiset,
+                });
+            }
+            match name.as_str() {
                 "String" => Ok(ReturnShape::OwnedString),
-                // `Ordering` / `cmp::Ordering` / `core::cmp::Ordering` /
-                // `std::cmp::Ordering`. We recognize the type by its last
-                // segment name and accept any path prefix because the
-                // canonical form varies across vstd specs.
+                // Any path prefix, since the canonical form varies across vstd specs.
                 "Ordering" => Ok(ReturnShape::OwnedOrdering),
                 _ => {
                     if is_single_seg && is_concretize_type(&name) {
@@ -1921,9 +1396,6 @@ pub fn classify_return(
                         Ok(ReturnShape::Primitive)
                     } else if is_single_seg && name.chars().next().is_some_and(|c| c.is_uppercase())
                     {
-                        // External user type (defined + `#[vcheck_provide]`'d in
-                        // another module). Same trait-resolved treatment as
-                        // a user type.
                         Ok(ReturnShape::OwnedUserType(seg.ident.clone()))
                     } else {
                         Err(Error::new_spanned(
@@ -1941,14 +1413,10 @@ and user-defined types (including `Self` inside an impl).",
         }
         Type::Tuple(tt) if tt.elems.is_empty() => Ok(ReturnShape::Unit),
         Type::Tuple(tt) if tt.elems.len() == 2 => {
-            // 2-tuple return. Each element is classified as if it were
-            // its own return type, then composed into Tuple2. The
-            // recursive call goes through classify_return so each elem
-            // can be e.g. `&[T]` or `Option<T>` etc.
+            // Each element is classified as its own return type.
             let mut iter = tt.elems.iter();
             let a = iter.next().unwrap();
             let b = iter.next().unwrap();
-            // Build a synthetic ReturnType for each elem and classify.
             let synth_a = ReturnType::Type(
                 verus_syn::Token![->](proc_macro2::Span::call_site()),
                 None,
@@ -1979,9 +1447,7 @@ and user-defined types (including `Self` inside an impl).",
     }
 }
 
-/// Replace every occurrence of the `Self` type (in `Type::Path`s) with the
-/// concrete impl Self type. Recurses into generic arguments, references,
-/// slices, and tuples.
+/// Replace every `Self` type path with the concrete impl type.
 pub fn replace_self_ty(ty: &mut Type, self_ty: &Ident) {
     use verus_syn::visit_mut::{self, VisitMut};
     struct R<'a> {
@@ -1989,8 +1455,6 @@ pub fn replace_self_ty(ty: &mut Type, self_ty: &Ident) {
     }
     impl<'a> VisitMut for R<'a> {
         fn visit_type_path_mut(&mut self, tp: &mut verus_syn::TypePath) {
-            // Replace a leading `Self` segment in a non-qualified path with the
-            // concrete type (works for `Self`, `Self::Item`, etc.).
             if tp.qself.is_none() && !tp.path.segments.is_empty() {
                 if tp.path.segments[0].ident == "Self" {
                     let span = tp.path.segments[0].ident.span();
@@ -2006,11 +1470,7 @@ pub fn replace_self_ty(ty: &mut Type, self_ty: &Ident) {
 
 #[cfg(test)]
 mod real_acceptance_tests {
-    //! `real` is accepted at spec-level use sites exactly like the
-    //! other Verus spec numeric types (`int`/`nat`) -- it lives in
-    //! `is_primitive_like` so contract expressions referencing it classify,
-    //! while the dedicated sampling-skip keeps it from being generated as a
-    //! parameter value (a `real` value only ever arises derived via `as real`).
+    //! `real` classifies at spec use sites but is never sampled as a parameter.
 
     use super::is_primitive_like;
 

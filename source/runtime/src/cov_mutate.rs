@@ -1,81 +1,38 @@
-//! Runtime support for `#[vcheck_cov_mutate]` — measures how thoroughly each
-//! marked fn's `ensures` clause covers its body.
-//!
-//! ## Architecture
-//!
-//! The macro emits one [`VcheckCovMutateTarget`] constant per marked fn,
-//! plus a synthesized `__vcheck_mutation_report` test. The target carries
-//! a slice of [`VcheckCovMutant`] records, one per mutation site found in
-//! the body. Each mutant has a `run` callback that executes a self-
-//! contained proptest harness against the mutated body, returning
-//! `true` when the post-condition fails on at least one input (the
-//! mutant is *killed*) or `false` when every input passes (the mutant
-//! *survives*).
-//!
-//! [`run_mutation_report`] walks the targets, tallies per-fn kill
-//! rates, prints a report to stderr, and panics when any per-fn
-//! threshold is violated. There is no external tool, no subprocess,
-//! and no JSON parsing — the entire pipeline runs in-process.
+//! Runtime for `#[vcheck_cov_mutate]`: measures how well each fn's `ensures` kills body mutants, fully in-process.
 
 use std::collections::BTreeMap;
 
-/// A function whose ensures-clause coverage we want to assess. One per
-/// `#[vcheck_cov_mutate]`-marked fn in the crate.
 #[derive(Clone, Debug)]
 pub struct VcheckCovMutateTarget {
-    /// Display name used in the report (qualified for impl methods,
-    /// e.g. `"Counter::step"`; bare ident for free fns).
+    /// Qualified for impl methods (`"Counter::step"`), bare ident for free fns.
     pub fn_name: &'static str,
-    /// Source file of the original fn (informational; the report uses
-    /// the per-mutant `line` instead).
+    /// Informational only; the report uses per-mutant `line`.
     pub file: &'static str,
-    /// One entry per mutation site found in the fn's body. Built at
-    /// macro expansion time by the body-mutator visitor.
     pub mutants: &'static [VcheckCovMutant],
-    /// Optional kill-rate threshold (0..=100). When set and the kill
-    /// rate falls below it, the report run panics so `cargo test`
-    /// fails.
+    /// Kill-rate percent (0..=100); below it the report panics.
     pub threshold: Option<u8>,
-    /// When `true`, the runner records the target in the report header
-    /// but does not execute the mutant runners. Useful for muting one
-    /// fn temporarily without removing the attribute.
+    /// Listed in the report but mutants are not run.
     pub skip: bool,
 }
 
-/// Metadata + executor for one body mutation. The `run` callback is a
-/// closure-equivalent fn the macro emits alongside the parallel mutant
-/// fn; it sets up a small proptest harness and returns whether the
-/// mutated body's post-condition was violated by any sampled input.
 #[derive(Clone, Debug)]
 pub struct VcheckCovMutant {
-    /// 1-based index used for diagnostics.
     pub idx: u32,
-    /// Source line of the mutation site in the original body.
     pub line: u32,
-    /// Short human-readable description (e.g. `"+ -> -"`,
-    /// `"return -> Default::default()"`).
+    /// e.g. `"+ -> -"`.
     pub description: &'static str,
-    /// Fn that runs the mutant's harness. Returns `true` if the mutant
-    /// is *killed* (some input made the post-condition fail) and
-    /// `false` if it *survives*.
+    /// Runs the mutant's in-process proptest harness.
     pub run: fn() -> MutantOutcome,
 }
 
-/// Outcome of running one mutant's harness in-process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MutantOutcome {
-    /// At least one input made the post-condition fail (mutant killed).
     Killed,
-    /// Every sampled input satisfied the post-condition (mutant
-    /// survived).
     Survived,
-    /// All sampled inputs were rejected by `prop_assume!` for the
-    /// pre-condition. The mutant is recorded but excluded from the
-    /// kill-rate denominator since we don't have evidence either way.
+    /// Every input rejected by the precondition; excluded from the kill-rate denominator.
     Inconclusive,
 }
 
-/// Aggregated per-fn results.
 #[derive(Default, Debug)]
 struct TargetResult {
     killed: u32,
@@ -94,18 +51,7 @@ impl TargetResult {
     }
 }
 
-/// Entry point invoked by the macro-emitted `__vcheck_mutation_report`
-/// test. Walks `targets`, runs each non-skipped mutant in process,
-/// prints a report, and panics on per-fn threshold violations.
-/// Entry point invoked by the macro-emitted `__vcheck_mutation_report`
-/// test. Walks `targets`, runs each non-skipped mutant in process,
-/// prints a concise report directly to the controlling terminal
-/// (`/dev/tty` on Unix; falls back to stderr on other platforms),
-/// and panics on per-fn threshold violations.
-///
-/// The terminal write bypasses cargo's per-test stdout/stderr
-/// capture, so plain `cargo test` shows the report inline without
-/// needing `--nocapture`.
+/// Writes to `/dev/tty` so plain `cargo test` shows the report without `--nocapture`.
 pub fn run_mutation_report(_crate_dir: &str, targets: &[VcheckCovMutateTarget]) {
     if targets.is_empty() {
         return;
@@ -160,18 +106,7 @@ pub fn run_mutation_report(_crate_dir: &str, targets: &[VcheckCovMutateTarget]) 
     }
 }
 
-/// Write `s` to the controlling terminal, bypassing cargo's per-test
-/// stdout/stderr capture. On Unix the terminal is reachable via
-/// `/dev/tty`. On other platforms (Windows) we fall back to stderr,
-/// which `cargo test` still captures by default — Windows users
-/// can pass `--nocapture` or `--show-output` to see the report.
-///
-/// Set `VERUS_SPEC_CHECK_COV_MUTATE_QUIET=1` to skip the terminal write and
-/// emit on stderr instead, so the report obeys normal `cargo test`
-/// capture. Useful when these harnesses run nested inside another test
-/// process, or in CI logs, where an uncapturable write is noise. The
-/// report is still there with `--nocapture` / `--show-output`, and still
-/// lands in captured output that a harness failure would print.
+/// `VERUS_SPEC_CHECK_COV_MUTATE_QUIET=1` uses stderr instead, for nested harnesses and CI logs.
 fn print_to_terminal(s: &str) {
     #[cfg(unix)]
     if !quiet_requested() {
@@ -182,15 +117,11 @@ fn print_to_terminal(s: &str) {
             }
         }
     }
-    // Non-Unix, quiet requested, or `/dev/tty` open/write failed (e.g.
-    // running headless under CI without a controlling terminal): fall
-    // back to stderr. Visible only with `--nocapture` / `--show-output`
-    // under cargo test.
+    // No tty (e.g. headless CI) or quiet: stderr, visible only with `--nocapture`.
     eprint!("{}", s);
 }
 
-/// Whether `VERUS_SPEC_CHECK_COV_MUTATE_QUIET` asks us to skip the `/dev/tty`
-/// write. Any value except unset, empty, or `0` counts as "quiet".
+/// Any value except unset, empty, or `0` counts as quiet.
 fn quiet_requested() -> bool {
     match std::env::var("VERUS_SPEC_CHECK_COV_MUTATE_QUIET") {
         Ok(v) => !v.is_empty() && v != "0",
@@ -198,9 +129,6 @@ fn quiet_requested() -> bool {
     }
 }
 
-/// Build the human-readable mutation coverage report as a single
-/// owned `String`. Caller decides what to do with it (write to file,
-/// print to stderr, both, panic with it as a message).
 fn format_report(
     targets: &[VcheckCovMutateTarget],
     results: &BTreeMap<&'static str, TargetResult>,

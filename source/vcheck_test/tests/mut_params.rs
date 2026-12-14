@@ -1,7 +1,6 @@
 mod common;
 use common::*;
 
-// Shared snippet: harness gate + verify gate at the bottom of this file.
 fn vec_push_snippet() -> String {
     vcheck_code! {
         #[vcheck(T = u32)]
@@ -64,8 +63,6 @@ test_vcheck_one_file! {
     } => HarnessOutcome::Pass { harnesses: 1 }
 }
 
-// A wrong `final`/`old` contract must be caught: this claims the pushed
-// element lands at the FRONT. False for any sampled non-empty v.
 test_vcheck_one_file! {
     #[test] wrong_mut_contract_is_caught vcheck_code! {
         #[vcheck(T = u32)]
@@ -79,9 +76,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::FailsHarness
 }
 
-// Mutable slice returns are copied into owned observations immediately after
-// the call. This ends the borrow before final(v) is evaluated and lets
-// cov_fuzz run non-failing length-preservation probes.
+// Snapshotting the returned slice ends the borrow so `final(v)` can be probed.
 test_vcheck_one_file! {
     #[test] mutable_slice_return_is_observable vcheck_code! {
         #[vcheck]
@@ -102,10 +97,7 @@ test_vcheck_one_file! {
     }
 }
 
-// Range-style mutable indexing returns a subslice. Its existing functional
-// clause identifies the old subrange but does not syntactically claim that
-// the base collection keeps its length, so the new return observation should
-// surface the previously identified Range<usize>::index_mut candidate.
+// The spec omits base-length preservation, so the probe should suggest it.
 test_vcheck_one_file! {
     #[test] mutable_subrange_confirms_base_length_candidate vcheck_code! {
         #[vcheck]
@@ -129,9 +121,7 @@ test_vcheck_one_file! {
     }
 }
 
-// The tuple form exercises split_at_mut's two returned borrows. Both halves
-// are snapshotted, after which the base Vec can be observed and the advisory
-// left-boundary / total-length probes can run.
+// Both halves of a tuple return are snapshotted before the base is observed.
 test_vcheck_one_file! {
     #[test] mutable_slice_pair_return_is_observable vcheck_code! {
         #[vcheck]

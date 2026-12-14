@@ -1,7 +1,6 @@
 mod common;
 use common::*;
 
-// Shared snippet: harness gate + verify gate at the bottom of this file.
 fn user_snippet() -> String {
     vcheck_code! {
         pub enum Permission {
@@ -59,15 +58,11 @@ test_vcheck_one_file! {
     #[test] impl_method_closure user_snippet() => HarnessOutcome::Pass { harnesses: 1 }
 }
 
-// the spec-fn closure the preprocessing pass
-// folds in must still verify.
+// The spec-fn closure folded in by preprocessing must still verify.
 test_verify_one_file! {
     #[test] verify_impl_method_closure user_snippet() => VerifyOutcome::Verifies
 }
 
-// checks only `name_len`, ignoring the revoked and quota clauses of
-// the spec. Caught as soon as a Revoked (or write-without-quota) User is
-// sampled.
 test_vcheck_one_file! {
     #[test] buggy_validator_is_caught vcheck_code! {
         pub enum Permission {

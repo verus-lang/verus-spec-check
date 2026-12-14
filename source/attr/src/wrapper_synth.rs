@@ -1,20 +1,6 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
-// The unified pass
-// ---------------------------------------------------------------------------
-
-/// Synthesize an `#[verifier::external_body]` exec wrapper fn from an
-/// `assume_specification` item. The wrapper preserves the marker attributes
-/// (`#[vcheck]` / `#[vcheck_provide]`), the generic params, the parameter list, the
-/// return type, and the contract; its body is a trusted call into the path
-/// the assume_specification names. Once the rest of the pass sees an ordinary
-/// `Item::Fn` with `#[vcheck]`, the existing pipeline (closure, harness emit,
-/// strategy sizing, etc.) carries the rest.
-///
-/// Returns `None` for shapes the synthesis can't handle (currently:
-/// assume_specification with a `qself` projection — `<Vec<T> as Clone>::clone`
-/// — that we don't yet emit a synthetic body for).
+/// External-body exec wrapper with the same markers and contract, so the normal `#[vcheck]` pipeline applies.
 pub fn synthesize_vcheck_wrapper_from_assume_spec(
     asp: &verus_syn::AssumeSpecification,
 ) -> Option<verus_syn::ItemFn> {
@@ -24,16 +10,12 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
         Signature, SignatureSpec, Stmt, Token,
     };
 
-    // Build the call expression that goes in the wrapper body.
     let func_path: Expr = Expr::Path(ExprPath {
         attrs: Vec::new(),
         qself: asp.qself.clone(),
         path: asp.path.clone(),
     });
 
-    // Collect the wrapper's parameter list and the call-site arguments.
-    // We renumber unnamed receivers (`&self`) to `__vcheck_self` so the
-    // synthesized body has a name to pass through.
     let mut wrapper_inputs: verus_syn::punctuated::Punctuated<FnArg, Token![,]> =
         verus_syn::punctuated::Punctuated::new();
     let mut call_args: Vec<Expr> = Vec::new();
@@ -43,15 +25,8 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
         for arg in inputs.iter() {
             match &arg.kind {
                 FnArgKind::Receiver(rcv) => {
-                    // Synthesize a typed-style first argument: `__vcheck_self: <Self type>`.
-                    // For an `assume_specification`, the receiver's type is
-                    // recoverable from the path's qself or first segment.
                     had_self = true;
                     let synth_name = Ident::new("__vcheck_self", rcv.self_token.span);
-                    // Best-effort Self type recovery: if the path is
-                    // `T::method`, the type is `T`. Use the qself if present;
-                    // otherwise build a `Type::Path` from all-but-the-last
-                    // segment.
                     let recv_ty = recover_receiver_type(asp);
                     let ref_ty: Type = if rcv.reference.is_some() {
                         if rcv.mutability.is_some() {
@@ -75,24 +50,11 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
                     call_args.push(verus_syn::parse_quote! { #synth_name });
                 }
                 FnArgKind::Typed(pt) => {
-                    // Special-case `&Container<E>` parameters: my harness
-                    // pipeline doesn't support `&Vec<T>` / `&Option<T>` /
-                    // etc. as parameters yet (the current `classify_param_type`
-                    // only handles `&[E]` and `&UserType`). Adapt by
-                    // stripping the outer reference and passing `&name` at
-                    // the call site, so the harness samples the owned form
-                    // and the trusted body still receives a borrow.
-                    //
-                    // `&mut Container<T>` is NOT adapted — we keep it as-is.
-                    // The harness emitter handles `&mut` by sampling the
-                    // owned form of the inner shape and passing
-                    // `&mut <id>` at the call site (see ParamShape::MutRef).
+                    // Harness can't sample `&Container`/`&prim` params; take owned and pass `&name` (`&mut` is handled by MutRef).
                     let mut adapted = arg.clone();
                     let mut needs_borrow = false;
                     if let FnArgKind::Typed(adapted_pt) = &mut adapted.kind {
                         if let Type::Reference(rty) = adapted_pt.ty.as_ref() {
-                            // Skip `&mut` — the harness emitter handles it
-                            // via the MutRef shape.
                             if rty.mutability.is_none() {
                                 if let Type::Path(tp) = rty.elem.as_ref() {
                                     if tp.qself.is_none() && !tp.path.segments.is_empty() {
@@ -110,16 +72,11 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
                                                 | "VecDeque"
                                                 | "Multiset"
                                                 | "String"
-                                                // Primitive number / Copy types
-                                                // — strip outer `&` so the
-                                                // harness samples by value and
-                                                // passes `&v` at the call.
                                                 | "f32" | "f64"
                                                 | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
                                                 | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
                                                 | "bool" | "char"
                                         ) {
-                                            // Strip the outer `&`.
                                             let inner = (*rty.elem).clone();
                                             adapted_pt.ty = Box::new(inner);
                                             needs_borrow = true;
@@ -138,48 +95,28 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
                             call_args.push(verus_syn::parse_quote! { #name });
                         }
                     } else {
-                        // Unnamed/complex pattern: we can't synthesize a
-                        // call-arg ident.
                         return None;
                     }
                 }
             }
         }
     }
-    let _ = had_self; // currently unused but kept for clarity
+    let _ = had_self;
 
     let mut body_call: Expr = Expr::Call(ExprCall {
         attrs: Vec::new(),
         func: Box::new(func_path),
         paren_token: Paren::default(),
         args: call_args.into_iter().collect(),
-        // verus_syn 2026-07-27+: synthesized wrapper calls are never atomic.
         atomically: None,
     });
 
-    // If we adapted any `&Container` param to its owned form, the wrapper's
-    // owned param is dropped at function exit. A `&T` return that borrows
-    // from such a param would dangle (E0515). Materialize an owned `T`
-    // instead by appending `.to_owned()` and rewriting the wrapper's
-    // output type from `&T` to the owned form. The contract was written
-    // with `res@`/`*res` semantics that work the same on the owned value
-    // because `View` impls agree (e.g. `String@ == &str@` for the same
-    // contents).
-    //
-    // The same dangle problem applies to `Option<&T>` and `Result<&T, E>`
-    // returns even when no `&Container` param was adapted — the harness
-    // pipeline's `classify_return` rejects `Option<&T>` because the
-    // nested `&T` element isn't classifiable. We rewrite ALL such returns
-    // (regardless of `any_param_adapted`) to `Option<T>` / `Result<T, E>`
-    // and append `.cloned()` / `.map(|x| x.clone())` so the harness sees
-    // an owned form.
+    // Borrowed returns become owned: they would dangle once adapted owned params drop, and classify_return rejects `Option<&T>`.
     let mut adjusted_output = asp.output.clone();
-    // Set when a `&X` return is materialized to owned `X`: the named
-    // return ident whose `*ret` derefs must be stripped from the contract.
+    // ret ident whose `*ret` derefs must be stripped from the contract
     let mut ret_deref_strip: Option<String> = None;
     if let verus_syn::ReturnType::Type(_, _, _, ty) = &asp.output {
-        // Case 1: bare `&T` return (only adapt if a `&Container` param
-        // was stripped to owned, otherwise the original lifetime is fine).
+        // bare `&T` only dangles if a param was adapted
         if any_param_adapted {
             if let Type::Reference(rty) = ty.as_ref() {
                 let inner = (*rty.elem).clone();
@@ -189,21 +126,13 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
                     None
                 };
                 let owned_ty: Option<Type> = match inner_name.as_deref() {
-                    // `&str` materializes as `String`; this matches the
-                    // engine's String/Seq<char> view interchangeability.
                     Some("str") => Some(verus_syn::parse_quote! { ::std::string::String }),
                     Some("Vec") | Some("String") | Some("Option") | Some("Result")
                     | Some("HashMap") | Some("HashSet") | Some("BTreeMap") | Some("BTreeSet")
                     | Some("VecDeque") => Some(inner.clone()),
                     _ => None,
                 };
-                // Bare single-segment `&X` (a type param like `&T`, or a
-                // primitive like `&u32`): materialize as owned `X` via the
-                // appended `.to_owned()`. The wrapper is fully
-                // monomorphized before rustc sees it (the unbound-params
-                // diagnostic guarantees every param is substituted), so
-                // `X: Clone` holds for the shapes that reach here; anything
-                // else fails loudly at the `.to_owned()` call.
+                // `&T`/`&u32`: the wrapper is monomorphized, so a non-Clone `X` fails loudly at `.to_owned()`
                 let owned_ty: Option<Type> = owned_ty.or_else(|| {
                     if let Type::Path(tp) = &inner {
                         if tp.qself.is_none()
@@ -215,12 +144,7 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
                     }
                     None
                 });
-                // `&[T]` return (e.g. `Vec::as_slice`, `Option::as_slice`):
-                // the elem is a `Type::Slice`, not a path. Materialize an
-                // owned `Vec<T>` — `<[T] as ToOwned>::Owned = Vec<T>`, so the
-                // appended `.to_owned()` below does the conversion, and the
-                // engine's `OwnedVec` return shape gives contracts the same
-                // `Seq<T>` view the original `&[T]` had.
+                // `&[T]` becomes `Vec<T>` via `ToOwned`, keeping the same `Seq<T>` view
                 let owned_ty: Option<Type> = owned_ty.or_else(|| {
                     if let Type::Slice(sl) = &inner {
                         let elem = (*sl.elem).clone();
@@ -230,7 +154,6 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
                     }
                 });
                 if let Some(owned) = owned_ty {
-                    // Replace the wrapper's output type.
                     if let verus_syn::ReturnType::Type(arrow, tracked, ret_pat, _) = &asp.output {
                         adjusted_output = verus_syn::ReturnType::Type(
                             arrow.clone(),
@@ -238,47 +161,27 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
                             ret_pat.clone(),
                             Box::new(owned.clone()),
                         );
-                        // The contract was written against a `&X` return;
-                        // now that the wrapper returns owned `X`, bare
-                        // `*ret` derefs in the contract no longer type.
-                        // Record the ret ident so requires/ensures get a
-                        // deref-strip below.
+                        // `*ret` no longer types on an owned return
                         if let Some(boxed) = ret_pat {
                             if let verus_syn::Pat::Ident(pi) = &boxed.1 {
                                 ret_deref_strip = Some(pi.ident.to_string());
                             }
                         }
                     }
-                    // Append `.to_owned()` to the trusted call so we
-                    // materialize an owned value before the wrapper's
-                    // owned params are dropped. `to_owned` works for `str
-                    // -> String` via `ToOwned` and for `T: Clone -> T`
-                    // via the blanket impl.
                     body_call = verus_syn::parse_quote! { (#body_call).to_owned() };
                 }
             }
         }
-        // Case 2: `Option<&T>` or `Result<&T, E>` or `Result<&T, &E>`
-        // return — the inner `&T` always blocks classify_return
-        // regardless of param adaptation. Always rewrite to the owned
-        // form.
+        // `Option<&T>` / `Result<&T, E>`: always rewrite, classify_return rejects the inner ref
         if let Type::Path(tp) = ty.as_ref() {
             if tp.qself.is_none() && !tp.path.segments.is_empty() {
                 let last_seg = tp.path.segments.last().unwrap();
                 let last_name = last_seg.ident.to_string();
                 if matches!(last_name.as_str(), "Option" | "Result") {
-                    // Get the first generic arg.
                     if let PathArguments::AngleBracketed(args) = &last_seg.arguments {
                         if let Some(GenericArgument::Type(inner_ty)) = args.args.first() {
                             if let Type::Reference(inner_rty) = inner_ty {
                                 let owned_inner: Type = (*inner_rty.elem).clone();
-                                // Also peel `&E` on the second arg for
-                                // `Result<&T, &E>`. The wrapper rewrite
-                                // strips both sides; the `.map(|x|
-                                // x.clone())` call lowered below handles
-                                // only the Ok side, so a separate
-                                // `.map_err(|e| e.clone())` is appended
-                                // when both sides were references.
                                 let mut err_was_ref = false;
                                 let owned_err: Option<Type> = if last_name == "Result" {
                                     if let Some(GenericArgument::Type(err_ty)) =
@@ -296,7 +199,6 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
                                 } else {
                                     None
                                 };
-                                // Build the new `Option<T>` / `Result<T, E>`.
                                 let mut new_path = tp.clone();
                                 let new_last = new_path.path.segments.last_mut().unwrap();
                                 if let PathArguments::AngleBracketed(ab) = &mut new_last.arguments {
@@ -321,12 +223,6 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
                                         Box::new(owned_outer.clone()),
                                     );
                                 }
-                                // Append `.cloned()` for Option, or
-                                // `.map(|x| x.clone())` for Result. Both
-                                // materialize the inner reference into
-                                // an owned value before the param drops.
-                                // For `Result<&T, &E>`, also map_err so
-                                // the Err side is owned.
                                 if last_name == "Option" {
                                     body_call = verus_syn::parse_quote! { (#body_call).cloned() };
                                 } else if err_was_ref {
@@ -348,13 +244,7 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
         }
     }
 
-    // The target may be an `unsafe fn` (e.g. `str::from_utf8_unchecked`) —
-    // syntactically undetectable from an assume_specification. Wrap the
-    // trusted call in `unsafe {}` unconditionally; `allow(unused_unsafe)`
-    // silences the warning for safe targets. Soundness note: the wrapper's
-    // requires clauses ARE the documented safety conditions (that's what
-    // the assume_specification asserts), and the harness only calls with
-    // requires satisfied.
+    // Target may be an undetectable `unsafe fn`; sound since the harness only calls with `requires` satisfied.
     let body_call: Expr = verus_syn::parse_quote! {
         #[allow(unused_unsafe)] unsafe { #body_call }
     };
@@ -363,16 +253,7 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
         stmts: vec![Stmt::Expr(body_call, None)],
     };
 
-    // Build the wrapper fn name. A unique counter wouldn't be stable across
-    // engine emissions; instead, derive from the path's last segment plus
-    // an ident-safe hash of the qself type (when present) so wrappers for
-    // different `<T as Trait>::method` instances don't collide on the
-    // last-segment name. Without this, marking both
-    // `<f32 as Clone>::clone` and `<f64 as Clone>::clone` would
-    // produce two identically-named wrappers. The same logic also
-    // disambiguates `Type::<T>::method` for different `T` in the second-
-    // to-last segment's path arguments (e.g. `Option::<u32>::is_some` vs
-    // `Option::<u64>::is_some`).
+    // Name derives from the full path (qself, prefix, generic args) so it is stable and collision-free.
     let last_seg_name = asp
         .path
         .segments
@@ -395,11 +276,6 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
         let toks = quote! { #ty };
         ident_sanitize(&toks.to_string())
     } else {
-        // No qself: include path-but-last to disambiguate `Foo::method` from
-        // `Bar::method` when both are marked. Also include any path
-        // arguments from each segment, sanitized, so that
-        // `Option::<u32>::is_some` and `Option::<u64>::is_some` produce
-        // distinct wrapper names.
         let segs: Vec<String> = asp
             .path
             .segments
@@ -422,27 +298,10 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
         format_ident!("__vcheck_assume_{}_{}", qself_suffix, last_seg_name)
     };
 
-    // Construct the SignatureSpec from the assume_spec's clauses.
-    //
-    // `returns expr` semantically means "the return value equals expr" but
-    // the harness emitter only walks `requires` / `ensures`. If the output
-    // has a named pattern (e.g. `-> (len: usize)`), translate the returns
-    // clause into an equivalent ensures clause `name == expr` so the
-    // harness can drive it. Without this conversion, `assume_specification`
-    // items written with `returns` instead of `ensures` produce no harness.
-    //
-    // When the source `assume_specification` has an UNNAMED return type
-    // (e.g. `-> u8` instead of `-> (res: u8)`), the synthesized wrapper
-    // gets a fresh `__vcheck_ret` name injected into the output type so the
-    // ensures-clause translation can refer to it. Without this, the
-    // returns clause is silently dropped and the harness emits no
-    // contract assertion at all — the test runs the call and discards
-    // the result, passing vacuously.
+    // Harness only reads requires/ensures, so `returns e` becomes `ensures ret == e` (else it passes vacuously).
     let mut requires = asp.requires.clone();
     let _ = &mut requires; // suppress unused-mut warning when no transform happens
     let mut ensures = asp.ensures.clone();
-    // Deref-strip for owned-materialized returns: rewrite `*ret` -> `ret`
-    // everywhere in the contract.
     if let Some(ret_name) = &ret_deref_strip {
         struct StripDeref<'a> {
             name: &'a str,
@@ -479,7 +338,6 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
     }
     let mut returns = asp.returns.clone();
     if let Some(ret_clause) = &asp.returns {
-        // Recover the named ret-pat (if any) from the output type.
         let existing_ret_ident: Option<Ident> = match &asp.output {
             verus_syn::ReturnType::Type(_, _, Some(boxed), _) => {
                 fn pat_to_ident(p: &verus_syn::Pat) -> Option<Ident> {
@@ -493,9 +351,6 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
             }
             _ => None,
         };
-        // Choose a return ident, synthesizing one if the source had no
-        // name. Inject the synthesized name into `adjusted_output` so
-        // the wrapper signature exposes it.
         let ret_id = match existing_ret_ident {
             Some(id) => Some(id),
             None => {
@@ -518,14 +373,11 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
                     );
                     Some(synth_id)
                 } else {
-                    // No return type (Unit). The `returns` clause is
-                    // semantically irrelevant; leave it untouched.
                     None
                 }
             }
         };
         if let Some(ret_id) = ret_id {
-            // Translate `returns expr` into `ensures (ret_id == expr)`.
             let ret_exprs: Vec<Expr> = ret_clause
                 .exprs
                 .exprs
@@ -533,12 +385,7 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
                 .map(|e| {
                     let lhs: Expr = verus_syn::parse_quote! { #ret_id };
                     let rhs = e.clone();
-                    // Wrap rhs in parens to avoid Rust's
-                    // chained-comparison parse error when the source
-                    // `returns` clause body itself contains a comparison
-                    // (e.g. `returns s@.len() == 0` would otherwise
-                    // produce `__vcheck_ret == s@.len() == 0` which Rust
-                    // refuses to parse as left-associative `==`).
+                    // parens avoid a chained-comparison parse error
                     verus_syn::parse_quote! { #lhs == (#rhs) }
                 })
                 .collect();
@@ -564,7 +411,6 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
                 },
             };
             ensures = Some(merged);
-            // Drop the returns clause now that it's been folded into ensures.
             returns = None;
         }
     }
@@ -579,8 +425,6 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
         invariants: asp.invariants.clone(),
         unwind: asp.unwind.clone(),
         with: None,
-        // verus_syn 2026-07-27+: synthesized wrapper specs carry no
-        // atomic clause (assume_specification targets are plain exec fns).
         atomic_spec: None,
     };
 
@@ -604,19 +448,7 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
         output: adjusted_output,
     };
 
-    // Carry the marker attributes through, plus stamp `#[verifier::external_body]`
-    // so verification doesn't try to check the body matches the contract.
-    // Keep the synthetic forwarding wrapper out of line as well. This does
-    // not control inlining of the external subject, but avoids erasing the
-    // stable wrapper boundary used by vcheck harnesses and diagnostics.
-    //
-    // Strip `#[verifier::when_used_as_spec(...)]` if present: it pairs the
-    // assume_specification with a spec fn whose generic signature we may
-    // have monomorphized via `#[vcheck(T = ...)]`. Keeping it on the wrapper
-    // would surface a mismatch ("when_used_as_spec function should have the
-    // same type parameters") at verification time. The original
-    // assume_specification still carries it and continues to satisfy the
-    // verifier; the wrapper is only consumed by the harness.
+    // Drop `when_used_as_spec`: after monomorphization its type params would mismatch.
     let mut attrs: Vec<Attribute> = asp
         .attrs
         .iter()
@@ -643,18 +475,12 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
     }) {
         attrs.push(ext_body);
     }
+    // `inline(never)` keeps the stable wrapper boundary harnesses rely on
     attrs.retain(|a| !a.path().is_ident("inline"));
     let no_inline: Attribute = verus_syn::parse_quote! { #[inline(never)] };
     attrs.push(no_inline);
 
-    // Stamp the assume-spec-target sentinel: which external fn the
-    // wrapper's trusted body calls (e.g. `u32::checked_add`). Stamped
-    // unconditionally so downstream passes can distinguish "wrapper over
-    // external code" from an ordinary fn — `#[vcheck_cov_fuzz]` uses this
-    // to route the target to external (instrumented-side-profile)
-    // measurement instead of source-level twin instrumentation, and the
-    // path string is what the profile extractor matches against
-    // demangled llvm-cov function names.
+    // `vcheck_cov_fuzz` uses this to route to external coverage; matched against demangled llvm-cov names.
     {
         let path = &asp.path;
         let compact = |tokens: String| tokens.replace(' ', "");
@@ -701,38 +527,13 @@ pub fn synthesize_vcheck_wrapper_from_assume_spec(
     })
 }
 
-/// Synthesize an `#[verifier::external_body]` + `#[vcheck]` exec wrapper fn from
-/// a `broadcast axiom fn` or `broadcast proof fn` item carrying `#[vcheck_axiom]`.
-///
-/// The wrapper has:
-///   - The same generics, params, and return type (typically `-> ()`).
-///   - `FnMode::Exec` instead of `FnMode::Proof` / `FnMode::ProofAxiom`.
-///   - The original `requires` and `ensures` clauses, with `#[trigger]`
-///     attribute strips on each expression (SMT-only annotations that
-///     would confuse the contract rewriter at runtime).
-///   - The `decreases` clause stripped (proof-only).
-///   - The `broadcast` modifier stripped.
-///   - An empty body `{}` (the trusted `external_body` body).
-///   - Stamped attributes: `#[vcheck]`, `#[verifier::external_body]`,
-///     `#[allow(dead_code, non_snake_case)]`.
-///
-/// Returns `None` when the source fn is not in `FnMode::Proof` or
-/// `FnMode::ProofAxiom`. The caller stripper should have ensured that
-/// before calling.
-///
-/// The wrapper ident is the original ident prefixed with `__vcheck_axiom_` so
-/// rust sees a distinct fn (the original proof fn is preserved so the
-/// verifier still uses it).
+/// Empty external-body exec twin `__vcheck_axiom_<name>` of a `#[vcheck_axiom]` proof fn; the original stays for the verifier.
 pub fn synthesize_vcheck_wrapper_from_proof_fn(
     item_fn: &verus_syn::ItemFn,
 ) -> Option<verus_syn::ItemFn> {
     use verus_syn::token::Brace;
     use verus_syn::{Block, FnMode, ModeExec, Signature, Token};
 
-    // Only accept proof/axiom shapes. Plain `Exec` or `Spec` fns shouldn't
-    // be `#[vcheck_axiom]`-marked; if they are, surface as no-op so the
-    // verifier sees the original unchanged. A future diagnostic could
-    // catch this earlier.
     match &item_fn.sig.mode {
         FnMode::Proof(_) | FnMode::ProofAxiom(_) => {}
         _ => return None,
@@ -740,11 +541,7 @@ pub fn synthesize_vcheck_wrapper_from_proof_fn(
 
     let wrapper_ident = format_ident!("__vcheck_axiom_{}", item_fn.sig.ident);
 
-    // Strip `#[trigger]` attributes from each expression inside requires /
-    // ensures. The contract rewriter at harness emission time evaluates
-    // each predicate as a runtime expression; `#[trigger]` is a `[NestedMeta]`
-    // attribute valid inside spec context only, and `quote!`-ing it into
-    // proptest's `prop_assert!` arguments produces invalid Rust.
+    // `#[trigger]` is spec-only and invalid inside runtime asserts
     let mut spec = item_fn.sig.spec.clone();
     if let Some(req) = &mut spec.requires {
         for e in req.exprs.exprs.iter_mut() {
@@ -756,11 +553,7 @@ pub fn synthesize_vcheck_wrapper_from_proof_fn(
             strip_trigger_attrs_in_expr(e);
         }
     }
-    // Drop `decreases` (proof-only termination machinery). The harness
-    // doesn't recurse; no termination obligation applies.
     spec.decreases = None;
-    // Drop `recommends` (spec-only hints). The harness doesn't enforce
-    // them; the SMT solver does at the original proof fn site.
     spec.recommends = None;
 
     let sig = Signature {
@@ -769,8 +562,6 @@ pub fn synthesize_vcheck_wrapper_from_proof_fn(
         asyncness: item_fn.sig.asyncness,
         unsafety: item_fn.sig.unsafety,
         abi: item_fn.sig.abi.clone(),
-        // Strip `broadcast` — only proof/axiom items broadcast, and the
-        // wrapper is exec.
         broadcast: None,
         mode: FnMode::Exec(ModeExec {
             exec_token: Token![exec](proc_macro2::Span::call_site()),
@@ -785,19 +576,12 @@ pub fn synthesize_vcheck_wrapper_from_proof_fn(
         output: item_fn.sig.output.clone(),
     };
 
-    // Empty trusted body. The harness emitter never executes it (the
-    // outer `external_body` annotation tells Verus to treat the body as
-    // opaque); proptest only checks the ensures clauses against sampled
-    // inputs.
     let block = Block {
         brace_token: Brace::default(),
         stmts: Vec::new(),
     };
 
     let vcheck_attr: Attribute = {
-        // If the source `#[vcheck_axiom(K = V, ...)]` carried substitution
-        // args, propagate them as `#[vcheck(K = V, ...)]` so the engine
-        // monomorphizes the wrapper with the same instantiation.
         let subst_attr = item_fn
             .attrs
             .iter()
@@ -805,7 +589,6 @@ pub fn synthesize_vcheck_wrapper_from_proof_fn(
             .cloned();
         match subst_attr {
             Some(orig) => {
-                // Replace the path segment `vcheck_axiom` -> `vcheck`.
                 let tokens = match &orig.meta {
                     Meta::List(list) => list.tokens.clone(),
                     _ => proc_macro2::TokenStream::new(),
@@ -832,29 +615,7 @@ pub fn synthesize_vcheck_wrapper_from_proof_fn(
     })
 }
 
-/// Synthesize a monomorphizing `#[vcheck]` wrapper from a *generic exec fn*
-/// carrying `#[vcheck(K = V, ...)]`. Substituting into the fn item itself
-/// (the previous behavior) breaks every generic caller of the fn, so —
-/// exactly like `synthesize_vcheck_wrapper_from_assume_spec` — we synthesize
-/// a parallel `#[verifier::external_body]` wrapper with the same generics,
-/// params, and contract, whose trusted body calls the original with an
-/// explicit turbofish (`orig::<K, ...>(args)`). The `#[vcheck(...)]` marker
-/// moves to the wrapper; the original keeps its generics and stays
-/// available to callers. The later `substitute_item` pass monomorphizes
-/// the wrapper's signature and rewrites the turbofish in its body
-/// (`visit_expr_path_mut` substitutes generic args in expression paths).
-///
-/// Returns `None` for shapes the synthesis can't handle: receivers
-/// (impl methods take a different path) and parameter patterns other than
-/// plain idents or `Tracked(x)` / `Ghost(x)` bindings.
-///
-/// Two internal paths:
-/// - fns with `Tracked(x)`/`Ghost(x)` params use a direct synthesis that
-///   rebuilds the permission constructors at the call site;
-/// - everything else delegates to
-///   `synthesize_vcheck_wrapper_from_assume_spec` via a synthetic
-///   `AssumeSpecification` whose path carries the turbofish — inheriting
-///   its `&Container`-param and reference-return adaptations.
+/// External-body wrapper calling `orig::<K, ..>(args)`, so the original keeps its generics for other callers.
 pub fn synthesize_vcheck_wrapper_from_generic_exec_fn(
     item_fn: &verus_syn::ItemFn,
 ) -> Option<verus_syn::ItemFn> {
@@ -863,13 +624,10 @@ pub fn synthesize_vcheck_wrapper_from_generic_exec_fn(
         Block, Expr, FnArgKind, FnMode, GenericParam, ModeExec, Pat, Signature, Stmt, Token,
     };
 
-    // Only exec-mode (or default-mode) fns.
     match &item_fn.sig.mode {
         FnMode::Exec(_) | FnMode::Default => {}
         _ => return None,
     }
-    // Must actually have type/const params (else in-place subst is a no-op
-    // and the ordinary path is fine).
     let has_ty_or_const = item_fn
         .sig
         .generics
@@ -880,9 +638,6 @@ pub fn synthesize_vcheck_wrapper_from_generic_exec_fn(
         return None;
     }
 
-    // Delegation path: no receiver, no Tracked/Ghost patterns — build a
-    // synthetic assume_specification and reuse its synthesizer (which
-    // adapts `&Container` params and materializes reference returns).
     let has_tracked_pattern = item_fn.sig.inputs.iter().any(|arg| {
         matches!(&arg.kind, FnArgKind::Typed(pt) if matches!(pt.pat.as_ref(), Pat::TupleStruct(_)))
     });
@@ -894,8 +649,8 @@ pub fn synthesize_vcheck_wrapper_from_generic_exec_fn(
     if has_receiver {
         return None;
     }
+    // Without Tracked/Ghost params, reuse the assume_spec synthesizer and its param/return adaptations.
     if !has_tracked_pattern {
-        // Turbofish path: `name::<T, N, ...>` in declaration order.
         let orig_ident = &item_fn.sig.ident;
         let mut tf_args: Vec<proc_macro2::TokenStream> = Vec::new();
         for p in item_fn.sig.generics.params.iter() {
@@ -952,10 +707,7 @@ pub fn synthesize_vcheck_wrapper_from_generic_exec_fn(
             semi: Default::default(),
         };
         let mut wrapper = synthesize_vcheck_wrapper_from_assume_spec(&synthetic)?;
-        // Rename `__vcheck_assume_<name>` -> `__vcheck_mono_<name>` so the
-        // harness name records the mono-wrapper provenance.
         wrapper.sig.ident = format_ident!("__vcheck_mono_{}", orig_ident);
-        // Unsafe originals: wrap the trusted body in an unsafe block.
         if item_fn.sig.unsafety.is_some() {
             let old_block = wrapper.block.clone();
             wrapper.block = Box::new(verus_syn::parse_quote! {{ unsafe #old_block }});
@@ -963,8 +715,6 @@ pub fn synthesize_vcheck_wrapper_from_generic_exec_fn(
         return Some(wrapper);
     }
 
-    // Build the turbofish: type/const params in declaration order
-    // (lifetimes omitted; they're inferred at the call).
     let mut turbofish_args: Vec<proc_macro2::TokenStream> = Vec::new();
     for p in item_fn.sig.generics.params.iter() {
         match p {
@@ -980,8 +730,6 @@ pub fn synthesize_vcheck_wrapper_from_generic_exec_fn(
         }
     }
 
-    // Tracked/Ghost path: direct synthesis rebuilding the permission
-    // constructors at the call site.
     let mut call_args: Vec<Expr> = Vec::new();
     for arg in item_fn.sig.inputs.iter() {
         match &arg.kind {
@@ -991,9 +739,7 @@ pub fn synthesize_vcheck_wrapper_from_generic_exec_fn(
                     let id = &pi.ident;
                     call_args.push(verus_syn::parse_quote! { #id });
                 }
-                // `Tracked(x): Tracked<..>` / `Ghost(x): Ghost<..>`
-                // patterns: rebuild the constructor at the call site,
-                // like the handwritten permission wrappers do.
+                // `Tracked(x)` / `Ghost(x)`: rebuild the constructor at the call
                 Pat::TupleStruct(ts) if ts.elems.len() == 1 => {
                     let ctor = &ts.path;
                     let inner = ts.elems.first().unwrap();
@@ -1014,15 +760,12 @@ pub fn synthesize_vcheck_wrapper_from_generic_exec_fn(
     let call_expr: Expr = verus_syn::parse_quote! {
         #orig_ident::<#(#turbofish_args),*>(#(#call_args),*)
     };
-    // Unsafe originals get an unsafe block; the wrapper itself stays safe
-    // (its body is trusted anyway under external_body).
     let call_expr: Expr = if item_fn.sig.unsafety.is_some() {
         verus_syn::parse_quote! { unsafe { #call_expr } }
     } else {
         call_expr
     };
 
-    // Contract: same requires/ensures, minus proof-only machinery.
     let mut spec = item_fn.sig.spec.clone();
     if let Some(req) = &mut spec.requires {
         for e in req.exprs.exprs.iter_mut() {
@@ -1036,14 +779,9 @@ pub fn synthesize_vcheck_wrapper_from_generic_exec_fn(
     }
     spec.decreases = None;
     spec.recommends = None;
-    // Wrapper doesn't unwind-spec: `no_unwind` clauses stay valid on the
-    // original; keep them off the wrapper (the harness doesn't check them).
     spec.unwind = None;
 
-    // `&X` return (shared): materialize as owned `X` via `.to_owned()` and
-    // strip `*ret` derefs from the contract — same adaptation the
-    // delegation path inherits from the assume-spec synthesizer. `&mut`
-    // returns stay unsupported (write-through unobservable).
+    // Shared `&X` returns become owned with `*ret` stripped; `&mut` returns stay unsupported.
     let mut output = item_fn.sig.output.clone();
     let mut call_expr = call_expr;
     if let verus_syn::ReturnType::Type(arrow, tracked, ret_pat, ty) = &item_fn.sig.output {
@@ -1130,7 +868,6 @@ pub fn synthesize_vcheck_wrapper_from_generic_exec_fn(
         stmts: vec![Stmt::Expr(call_expr, None)],
     };
 
-    // Move the marker (with its subst tokens) onto the wrapper.
     let vcheck_attr: Attribute = {
         let orig = item_fn.attrs.iter().find(|a| attr_is(a, "vcheck")).cloned();
         match orig {
@@ -1161,16 +898,7 @@ pub fn synthesize_vcheck_wrapper_from_generic_exec_fn(
     })
 }
 
-/// Visit an `Expr` and remove any leading `#[trigger]` attributes (and
-/// `#![trigger ...]` inner attrs) from the expression itself and any of
-/// its sub-expressions. The Verus SMT solver consumes triggers; at the
-/// runtime harness level they're noise that proptest can't parse.
-///
-/// We use a `VisitMut` rather than the existing `ContractRewriter`
-/// machinery because the strip needs to happen *before*
-/// the wrapper item gets fed back into the engine — at that point the
-/// `Expr` nodes are still raw and not yet inside a `verus_spec_check_unverified!`
-/// engine block.
+/// Triggers are SMT-only and break runtime asserts; stripped before the engine sees the item.
 pub fn strip_trigger_attrs_in_expr(e: &mut Expr) {
     use verus_syn::visit_mut::{visit_expr_mut, VisitMut};
     struct R;
@@ -1183,16 +911,12 @@ pub fn strip_trigger_attrs_in_expr(e: &mut Expr) {
         }
     }
     R.visit_expr_mut(e);
-    // Also strip inner `#![trigger ...]` attrs if present at this level.
     if let Some(attrs) = expr_attrs_mut(e) {
         attrs.retain(|a| !attr_is(a, "trigger"));
     }
     let _ = visit_expr_mut::<R>;
 }
 
-/// Return mutable access to the outer attribute slice of an `Expr`. Only
-/// expression kinds that carry attributes return `Some`; for kinds without
-/// an `attrs` field this returns `None`.
 pub fn expr_attrs_mut(e: &mut Expr) -> Option<&mut Vec<Attribute>> {
     match e {
         Expr::Array(x) => Some(&mut x.attrs),
@@ -1237,7 +961,6 @@ pub fn expr_attrs_mut(e: &mut Expr) -> Option<&mut Vec<Attribute>> {
     }
 }
 
-/// Recover the receiver type for a method-shaped assume_specification path.
 pub fn simple_pat_ident(pat: &verus_syn::Pat) -> Option<Ident> {
     use verus_syn::Pat;
     match pat {
@@ -1247,18 +970,14 @@ pub fn simple_pat_ident(pat: &verus_syn::Pat) -> Option<Ident> {
     }
 }
 
-/// Recover the receiver type for a method-shaped assume_specification path.
-/// `Vec::<T>::push` -> `Vec::<T>`. `<Vec<T> as Clone>::clone` -> `Vec<T>`
-/// (recovered from the qself).
+/// `Vec::<T>::push` -> `Vec::<T>`; `<Vec<T> as Clone>::clone` -> `Vec<T>`.
 pub fn recover_receiver_type(asp: &verus_syn::AssumeSpecification) -> Type {
     if let Some(qself) = &asp.qself {
         return (*qself.ty).clone();
     }
-    // Drop the last path segment and reconstitute as a Type.
     let mut path = asp.path.clone();
     if path.segments.len() >= 2 {
-        // Pop the last segment; rebuild the punctuated list because there's
-        // no public API to flush trailing punctuation cleanly.
+        // rebuilt because popping leaves trailing punctuation
         let mut segs: Vec<verus_syn::PathSegment> = path.segments.iter().cloned().collect();
         segs.pop();
         path.segments = segs.into_iter().collect();
@@ -1266,9 +985,6 @@ pub fn recover_receiver_type(asp: &verus_syn::AssumeSpecification) -> Type {
     Type::Path(verus_syn::TypePath { qself: None, path })
 }
 
-/// Diagnostic for a body-less / `uninterp spec fn` reached from a `#[vcheck]`
-/// closure. The exec_spec engine cannot generate a runnable companion for
-/// it, so the harness has nothing to evaluate the contract against.
 pub fn uninterp_spec_message(qualified_name: &str) -> String {
     format!(
         "verus_spec_check: the spec function `{name}` has no body (it is `uninterp` or otherwise \
@@ -1295,9 +1011,6 @@ mod vcheck_axiom_tests {
     use quote::quote;
     use verus_syn::parse_quote;
 
-    /// `#[vcheck_axiom]` on a `broadcast proof fn` should produce a sibling
-    /// exec wrapper named `__vcheck_axiom_<original>` with the same params
-    /// and ensures, `FnMode::Exec`, and an empty body.
     #[test]
     fn proof_fn_wrapper_basic() {
         let f: verus_syn::ItemFn = parse_quote! {
@@ -1307,24 +1020,16 @@ mod vcheck_axiom_tests {
         };
         let w = synthesize_vcheck_wrapper_from_proof_fn(&f).expect("wrapper synthesized");
         assert_eq!(w.sig.ident, "__vcheck_axiom_ax");
-        // Block must be empty (trusted external_body).
         assert!(w.block.stmts.is_empty());
-        // Decreases stripped — proof-only.
         assert!(w.sig.spec.decreases.is_none());
-        // Broadcast stripped (the wrapper is a plain exec fn).
         assert!(w.sig.broadcast.is_none());
-        // Mode lowered to Exec.
         assert!(matches!(w.sig.mode, verus_syn::FnMode::Exec(_)));
-        // The wrapper should have the marker attrs we stamp.
         let attr_strs: Vec<String> = w.attrs.iter().map(|a| quote!(#a).to_string()).collect();
         let joined = attr_strs.join(" ");
         assert!(joined.contains("vcheck"));
         assert!(joined.contains("external_body"));
     }
 
-    /// `#[vcheck_axiom]` on a `broadcast axiom fn` (no body, semicolon-
-    /// terminated) should also produce a wrapper. Same conditions as
-    /// the proof-fn case.
     #[test]
     fn axiom_fn_wrapper_basic() {
         let f: verus_syn::ItemFn = parse_quote! {
@@ -1337,10 +1042,6 @@ mod vcheck_axiom_tests {
         assert!(matches!(w.sig.mode, verus_syn::FnMode::Exec(_)));
     }
 
-    /// `#[vcheck_axiom(T = u8, N = 4)]` on a generic proof fn should
-    /// propagate the substitution into the synthesized wrapper's
-    /// `#[vcheck(T = u8, N = 4)]` attribute so the engine's
-    /// monomorphization path picks it up.
     #[test]
     fn proof_fn_wrapper_carries_subst_attr() {
         let f: verus_syn::ItemFn = parse_quote! {
@@ -1352,16 +1053,11 @@ mod vcheck_axiom_tests {
         let w = synthesize_vcheck_wrapper_from_proof_fn(&f).expect("wrapper synthesized");
         let attr_strs: Vec<String> = w.attrs.iter().map(|a| quote!(#a).to_string()).collect();
         let joined = attr_strs.join(" ");
-        // The wrapper's `#[vcheck(...)]` should carry over the
-        // `T = u8 , N = 4` substitution. Token-level check tolerates
-        // whitespace variations from `quote!`.
         assert!(joined.contains("vcheck"));
         assert!(joined.contains("T = u8"));
         assert!(joined.contains("N = 4"));
     }
 
-    /// `#[vcheck_axiom]` on a plain exec fn must return `None` — the
-    /// wrapper synthesis is only meaningful for proof / axiom fns.
     #[test]
     fn rejects_exec_fn() {
         let f: verus_syn::ItemFn = parse_quote! {
@@ -1373,10 +1069,6 @@ mod vcheck_axiom_tests {
 
 #[cfg(test)]
 mod ref_container_adaptation_tests {
-    //! Fix coverage: `&BTreeMap` / `&BTreeSet` / `&VecDeque` params adapt
-    //! to owned form (like `&Vec` / `&HashMap`), and `&[T]` returns from
-    //! adapted-param wrappers materialize an owned `Vec<T>` via
-    //! `.to_owned()` instead of emitting a lifetime-less `&[T]`.
     use super::*;
     use quote::quote;
     use verus_syn::parse_quote;
@@ -1418,8 +1110,6 @@ mod ref_container_adaptation_tests {
         );
     }
 
-    /// `&BTreeMap<K, V>` param: the wrapper's param becomes the owned
-    /// `BTreeMap<K, V>` and the call site borrows it.
     #[test]
     fn btree_map_ref_param_adapts_to_owned() {
         let item: Item = parse_quote! {
@@ -1445,9 +1135,6 @@ mod ref_container_adaptation_tests {
         );
     }
 
-    /// `&Vec<T>` param with a `&[T]` return (`Vec::as_slice`): the return
-    /// type must rewrite to the owned `Vec<T>` with a `.to_owned()`
-    /// materialization (previously emitted a lifetime-less `&[T]`, E0106).
     #[test]
     fn slice_return_materializes_owned_vec() {
         let item: Item = parse_quote! {
@@ -1480,10 +1167,6 @@ mod ref_container_adaptation_tests {
 
 #[cfg(test)]
 mod allocator_generic_diag {
-    //! Diagnostic tests: an `assume_specification` on an allocator-generic
-    //! method (`<T, A: Allocator>`) with a full `#[vcheck(T = .., A = ..)]`
-    //! instantiation should produce a monomorphic synthesized wrapper, the
-    //! same way the single-`<T>` Option/Result specs do.
     use super::*;
     use verus_syn::parse_quote;
 
@@ -1494,8 +1177,6 @@ mod allocator_generic_diag {
         }
     }
 
-    /// Sanity: the wrapper synthesis itself succeeds for an allocator-generic
-    /// `&mut Vec<T, A>` receiver-less spec.
     #[test]
     fn synth_wrapper_for_allocator_generic() {
         let item: Item = parse_quote! {
@@ -1528,8 +1209,6 @@ mod allocator_generic_diag {
         out
     }
 
-    /// End-to-end preprocess: the folded engine block should contain a
-    /// monomorphic `__vcheck_assume_*` wrapper (T and A substituted away).
     #[test]
     fn preprocess_monomorphizes_allocator_generic() {
         let dump = preprocess_dump(quote::quote! {
@@ -1546,14 +1225,12 @@ mod allocator_generic_diag {
             dump.contains("__vcheck_assume"),
             "no __vcheck_assume wrapper in folded output"
         );
-        // Both generic params (T and A) must be substituted away.
         assert!(
             dump.contains("Vec < u32 , core :: alloc :: Global >"),
             "wrapper not monomorphized: {dump}"
         );
     }
 
-    /// Contrast baseline: single-`<T>` Option-shaped spec (known to work).
     #[test]
     fn preprocess_monomorphizes_single_type_param() {
         let dump = preprocess_dump(quote::quote! {

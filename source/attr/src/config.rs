@@ -1,7 +1,6 @@
 use super::*;
 
-/// Sentinel doc string prefixes used to stash the target
-/// path of synthesized wrappers
+// Doc-attr sentinels that carry `#[vcheck(...)]` options past the attribute strip.
 pub const BACKEND_DOC_PREFIX: &str = "verus_spec_check::backend = ";
 pub const BOLERO_MODE_DOC_PREFIX: &str = "verus_spec_check::bolero::mode = ";
 pub const ASSUME_SPEC_TARGET_DOC_PREFIX: &str = "verus_spec_check::assume_spec_target = ";
@@ -9,14 +8,7 @@ pub const ASSUME_SPEC_TYPE_PARAMS_DOC_PREFIX: &str = "verus_spec_check::assume_s
 pub const MIRI_MODE_DOC_PREFIX: &str = "verus_spec_check::miri::mode = ";
 pub const SKIP_REGULAR_HARNESS_DOC: &str = "verus_spec_check::skip_regular_harness";
 
-/// Per-`#[vcheck]` Miri opt-in/opt-out mode. Carried alongside the contract
-/// target through to the harness emitter, which translates `Skip` into a
-/// `#[cfg_attr(miri, ignore)]` attribute on the emitted `#[test]` fn.
-///
-/// `Auto` is the default and currently equivalent to `Run`. Reserved as a
-/// distinct variant so future heuristics (e.g. "skip if the param list
-/// references `String`/`Vec` with a high case count") can flip the default
-/// without breaking explicit opt-in callers.
+/// `Skip` emits `#[cfg_attr(miri, ignore)]`; `Auto` currently behaves like `Run`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VcheckMiriMode {
     #[default]
@@ -26,39 +18,28 @@ pub enum VcheckMiriMode {
 }
 
 impl VcheckMiriMode {
-    /// True if the emitted harness should carry `#[cfg_attr(miri, ignore)]`.
     pub fn should_skip_under_miri(self) -> bool {
         matches!(self, VcheckMiriMode::Skip)
     }
 }
 
-/// Scan a single `#[vcheck(...)]` attribute for `miri = "..."`. Returns the
-/// parsed mode if a `miri = "..."` pair is present and recognised; returns
-/// `Auto` for any other form (bare `#[vcheck]`, `#[vcheck(N = 4)]` without a
-/// `miri` key, etc.). Unknown string values fall back to `Auto` and trigger
-/// no error — emission silently runs the harness, matching the default.
+/// Missing or unknown `miri = "..."` values silently yield `Auto`.
 pub fn parse_marker_miri_mode(attr: &Attribute) -> VcheckMiriMode {
     let tokens = match &attr.meta {
         Meta::Path(_) => return VcheckMiriMode::Auto,
         Meta::List(list) => list.tokens.clone(),
         Meta::NameValue(_) => return VcheckMiriMode::Auto,
     };
-    // Walk the attribute's token stream looking for the `miri = "..."`
-    // pair. We do a token-tree scan rather than re-using the Subst parser
-    // because Subst silently routes string-literal RHS into the const-param
-    // map, where it'd silently no-op for the `miri` key.
+    // Not the Subst parser: it would swallow a string RHS into the const map.
     let mut iter = tokens.into_iter().peekable();
     while let Some(tt) = iter.next() {
         if let proc_macro2::TokenTree::Ident(id) = &tt {
             if id == "miri" {
-                // Expect `= "<mode>"`.
                 if let Some(proc_macro2::TokenTree::Punct(p)) = iter.peek() {
                     if p.as_char() == '=' {
                         let _ = iter.next();
                         if let Some(proc_macro2::TokenTree::Literal(lit)) = iter.next() {
                             let s = lit.to_string();
-                            // Literal::to_string includes the surrounding
-                            // quotes for string literals.
                             let trimmed = s.trim_matches('"');
                             return match trimmed {
                                 "skip" => VcheckMiriMode::Skip,
@@ -75,67 +56,35 @@ pub fn parse_marker_miri_mode(attr: &Attribute) -> VcheckMiriMode {
     VcheckMiriMode::Auto
 }
 
-/// Return the `miri` mode for a `#[vcheck(...)]` attribute on a free fn
-/// (`Item`). Returns `Auto` if no `#[vcheck]` attribute is present.
-///
-/// Looks at two sources, in order:
-///
-/// 1. The doc-comment sentinel stamped by `stamp_miri_mode_sentinel_item`
-///    during `vcheck_provide_preprocess`. This is the form the
-///    `verus_spec_check_unverified!` macro sees on items handed off to the
-///    engine, since the original `#[vcheck(...)]` attribute is stripped
-///    before fold.
-/// 2. The original `#[vcheck(...)]` attribute itself. This covers callers
-///    that read the mode before `vcheck_provide_preprocess` strips it (no
-///    such call exists today, but the redundant scan is cheap and
-///    forward-compatible).
+/// Doc sentinel first (the attribute is stripped before fold), then the raw `#[vcheck]`.
+pub fn vcheck_miri_mode_from_attrs(attrs: &[Attribute]) -> VcheckMiriMode {
+    miri_mode_from_doc_sentinel(attrs).unwrap_or_else(|| {
+        attrs
+            .iter()
+            .find(|a| attr_is(a, "vcheck"))
+            .map(parse_marker_miri_mode)
+            .unwrap_or_default()
+    })
+}
+
 pub fn item_vcheck_miri_mode(item: &Item) -> VcheckMiriMode {
-    if let Some(attrs) = item_attrs(item) {
-        if let Some(mode) = miri_mode_from_doc_sentinel(attrs) {
-            return mode;
-        }
-    }
-    item_attrs(item)
-        .and_then(|attrs| attrs.iter().find(|a| attr_is(a, "vcheck")))
-        .map(parse_marker_miri_mode)
-        .unwrap_or_default()
+    item_attrs(item).map(|a| vcheck_miri_mode_from_attrs(a)).unwrap_or_default()
 }
 
-/// Return the `miri` mode for a `#[vcheck(...)]` attribute on an impl method.
-///
-/// See [`item_vcheck_miri_mode`] for the sentinel-vs-attribute resolution
-/// order.
 pub fn impl_fn_vcheck_miri_mode(f: &verus_syn::ImplItemFn) -> VcheckMiriMode {
-    if let Some(mode) = miri_mode_from_doc_sentinel(&f.attrs) {
-        return mode;
-    }
-    f.attrs
-        .iter()
-        .find(|a| attr_is(a, "vcheck"))
-        .map(parse_marker_miri_mode)
-        .unwrap_or_default()
+    vcheck_miri_mode_from_attrs(&f.attrs)
 }
 
-
-
-/// Stamp a `#[doc = "verus_spec_check::miri::mode = <mode>"]` sentinel attribute on
-/// the item when its `#[vcheck(...)]` carried `miri = "..."`. No-op when the
-/// item has no `#[vcheck]` attribute, no `miri` key, or the mode is the default
-/// `Auto` (which doesn't need to survive — `Auto` is the engine default).
 pub fn stamp_miri_mode_sentinel_item(item: &mut Item) {
     let mode = item_vcheck_miri_mode(item);
     stamp_miri_mode_sentinel_on_attrs(item_attrs_mut(item), mode);
 }
 
-/// Same as [`stamp_miri_mode_sentinel_item`] but for impl-fn items.
 pub fn stamp_miri_mode_sentinel_impl_fn(f: &mut verus_syn::ImplItemFn) {
     let mode = impl_fn_vcheck_miri_mode(f);
     stamp_miri_mode_sentinel_on_attrs(Some(&mut f.attrs), mode);
 }
 
-/// Push the doc sentinel onto the given attrs slot. No-op for `Auto`
-/// (which carries no information that needs to survive a strip) and for
-/// items without an attribute slot.
 pub fn stamp_miri_mode_sentinel_on_attrs(attrs: Option<&mut Vec<Attribute>>, mode: VcheckMiriMode) {
     let attrs = match attrs {
         Some(a) => a,
@@ -144,7 +93,7 @@ pub fn stamp_miri_mode_sentinel_on_attrs(attrs: Option<&mut Vec<Attribute>>, mod
     let token = match mode {
         VcheckMiriMode::Skip => "skip",
         VcheckMiriMode::Run => "run",
-        // Auto is the engine default; no need to materialize.
+        // engine default, nothing to stamp
         VcheckMiriMode::Auto => return,
     };
     let doc_value = format!("{MIRI_MODE_DOC_PREFIX}{token}");
@@ -152,12 +101,8 @@ pub fn stamp_miri_mode_sentinel_on_attrs(attrs: Option<&mut Vec<Attribute>>, mod
     attrs.push(attr);
 }
 
-/// Recover the Miri mode from a doc-comment sentinel attribute. Returns
-/// `None` when no sentinel is present (in which case callers should fall
-/// back to scanning the original `#[vcheck(...)]` attribute, if any).
 pub fn miri_mode_from_doc_sentinel(attrs: &[Attribute]) -> Option<VcheckMiriMode> {
     for a in attrs {
-        // Looking for `#[doc = "verus_spec_check::miri::mode = <mode>"]`.
         let mnv = match &a.meta {
             Meta::NameValue(mnv) => mnv,
             _ => continue,
@@ -165,7 +110,6 @@ pub fn miri_mode_from_doc_sentinel(attrs: &[Attribute]) -> Option<VcheckMiriMode
         if !mnv.path.get_ident().map(|id| id == "doc").unwrap_or(false) {
             continue;
         }
-        // The RHS is an expression; the literal form is a string.
         if let Expr::Lit(lit) = &mnv.value {
             if let verus_syn::Lit::Str(s) = &lit.lit {
                 let v = s.value();
@@ -182,9 +126,6 @@ pub fn miri_mode_from_doc_sentinel(attrs: &[Attribute]) -> Option<VcheckMiriMode
     None
 }
 
-/// Which property-testing backend a `#[vcheck]` harness should target?
-/// By default, proptest and bolero are supported. Miri may be supported 
-/// in the future.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VcheckBackend {
     #[default]
@@ -192,28 +133,14 @@ pub enum VcheckBackend {
     Bolero,
 }
 
-/// Which bolero *mode* a `#[vcheck(mode = "...")]` selects when the backend is
-/// bolero. Both modes emit the identical `bolero::check!()` harness (bolero
-/// picks its engine from compile-time `cfg` set by the `cargo bolero`
-/// subcommand. THis records *intent*, so tooling knows which
-/// `cargo bolero test --engine <e>` to drive and so later phases can `cfg`-gate
-/// a harness (never via `#[ignore]`, which is invisible to cargo-bolero).
-///
-/// - `Fuzz`: coverage-guided fuzzing (libfuzzer / AFL / honggfuzz).
-/// - `Kani`: bounded model checking via kani.
-/// - `None`: no bolero mode, so revert to the proptest backend.
+/// Records intent only: both emit the same `bolero::check!()`; cargo-bolero picks the engine via `cfg`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VcheckBoleroMode {
     Fuzz,
     Kani,
 }
 
-/// Extract the string value of a `key = "..."` pair from a `#[vcheck(...)]`
-/// attribute's token stream. Returns `None` for bare `#[vcheck]`, a name-value
-/// `#[vcheck = ...]`, a missing key, or a non-string-literal RHS. A token-tree
-/// scan (rather than the `Subst` parser) so a string RHS isn't silently
-/// swallowed into the const-param map — same rationale as
-/// `parse_marker_miri_mode`.
+/// Token scan, not the `Subst` parser, which would swallow a string RHS into the const map.
 pub fn marker_string_value(attr: &Attribute, key: &str) -> Option<String> {
     let tokens = match &attr.meta {
         Meta::List(list) => list.tokens.clone(),
@@ -227,8 +154,6 @@ pub fn marker_string_value(attr: &Attribute, key: &str) -> Option<String> {
                     if p.as_char() == '=' {
                         let _ = iter.next();
                         if let Some(proc_macro2::TokenTree::Literal(lit)) = iter.next() {
-                            // `Literal::to_string` includes the surrounding
-                            // quotes for string literals.
                             return Some(lit.to_string().trim_matches('"').to_string());
                         }
                     }
@@ -239,39 +164,21 @@ pub fn marker_string_value(attr: &Attribute, key: &str) -> Option<String> {
     None
 }
 
-/// Resolve the vcheck backend for a single `#[vcheck(...)]` attribute.
-///
-/// Recognises two spellings, with `mode` taking precedence over `backend`:
-///
-/// - `mode = "proptest" | "fuzz" | "kani"` -- the user-facing selector.
-///   `proptest` -> `Proptest`; `fuzz` / `kani` -> `Bolero`.
-/// - `backend = "bolero" | "proptest"` -- the original spelling, kept for
-///   back-compat. `bolero` -> `Bolero`.
-///
-/// Any other form (bare `#[vcheck]`, a missing/unknown value) falls back to
-/// `Proptest`, matching the `miri` key's lenient handling.
+/// `mode` takes precedence over the legacy `backend` key; unknown values yield `Proptest`.
 pub fn parse_marker_backend(attr: &Attribute) -> VcheckBackend {
-    // `mode` wins if present.
     if let Some(m) = marker_string_value(attr, "mode") {
         return match m.as_str() {
             "fuzz" | "kani" => VcheckBackend::Bolero,
-            // "proptest" and any unknown value -> the default backend.
             _ => VcheckBackend::Proptest,
         };
     }
     match marker_string_value(attr, "backend").as_deref() {
         Some("bolero") => VcheckBackend::Bolero,
-        // "proptest" and any unknown value -> the default backend.
         _ => VcheckBackend::Proptest,
     }
 }
 
-/// Resolve the bolero mode for a single `#[vcheck(...)]` attribute. Returns
-/// `None` when the resolved backend is proptest.
-///
-/// - `mode = "fuzz"` -> `Fuzz`; `mode = "kani"` -> `Kani`.
-/// - No `mode`, but `backend = "bolero"` -> `Fuzz` (the general bolero default,
-///   preserving the pre-`mode` behavior for the `backend` spelling).
+/// Legacy `backend = "bolero"` without `mode` implies `Fuzz`.
 pub fn parse_marker_bolero_mode(attr: &Attribute) -> Option<VcheckBoleroMode> {
     if let Some(m) = marker_string_value(attr, "mode") {
         return match m.as_str() {
@@ -286,78 +193,51 @@ pub fn parse_marker_bolero_mode(attr: &Attribute) -> Option<VcheckBoleroMode> {
     }
 }
 
-/// Return the backend for a `#[vcheck(...)]` attribute on a free fn (`Item`).
-/// Returns the default (`Proptest`) if no `#[vcheck]` attribute is present.
+pub fn vcheck_backend_from_attrs(attrs: &[Attribute]) -> VcheckBackend {
+    backend_from_doc_sentinel(attrs).unwrap_or_else(|| {
+        attrs
+            .iter()
+            .find(|a| attr_is(a, "vcheck"))
+            .map(parse_marker_backend)
+            .unwrap_or_default()
+    })
+}
+
 pub fn item_vcheck_backend(item: &Item) -> VcheckBackend {
-    if let Some(attrs) = item_attrs(item) {
-        if let Some(backend) = backend_from_doc_sentinel(attrs) {
-            return backend;
-        }
-    }
-    item_attrs(item)
-        .and_then(|attrs| attrs.iter().find(|a| attr_is(a, "vcheck")))
-        .map(parse_marker_backend)
-        .unwrap_or_default()
+    item_attrs(item).map(|a| vcheck_backend_from_attrs(a)).unwrap_or_default()
 }
 
-/// Return the backend for a `#[vcheck(...)]` attribute on an impl method.
-/// See [`item_vcheck_backend`] for the sentinel-vs-attribute resolution order.
 pub fn impl_fn_vcheck_backend(f: &verus_syn::ImplItemFn) -> VcheckBackend {
-    if let Some(backend) = backend_from_doc_sentinel(&f.attrs) {
-        return backend;
-    }
-    f.attrs
-        .iter()
-        .find(|a| attr_is(a, "vcheck"))
-        .map(parse_marker_backend)
-        .unwrap_or_default()
+    vcheck_backend_from_attrs(&f.attrs)
 }
 
-/// Return the bolero mode for a `#[vcheck(...)]` attribute on a free fn (`Item`).
-/// Returns `None` when there is no `#[vcheck]` or the backend is proptest.
-/// Resolution order mirrors [`item_vcheck_backend`]: doc sentinel first, then the
-/// original `#[vcheck(...)]` attribute.
+pub fn vcheck_bolero_mode_from_attrs(attrs: &[Attribute]) -> Option<VcheckBoleroMode> {
+    bolero_mode_from_doc_sentinel(attrs).or_else(|| {
+        attrs
+            .iter()
+            .find(|a| attr_is(a, "vcheck"))
+            .and_then(parse_marker_bolero_mode)
+    })
+}
+
 pub fn item_vcheck_bolero_mode(item: &Item) -> Option<VcheckBoleroMode> {
-    if let Some(attrs) = item_attrs(item) {
-        if let Some(mode) = bolero_mode_from_doc_sentinel(attrs) {
-            return Some(mode);
-        }
-    }
-    item_attrs(item)
-        .and_then(|attrs| attrs.iter().find(|a| attr_is(a, "vcheck")))
-        .and_then(parse_marker_bolero_mode)
+    item_attrs(item).and_then(|a| vcheck_bolero_mode_from_attrs(a))
 }
 
-/// Return the bolero mode for a `#[vcheck(...)]` attribute on an impl method.
-/// See [`item_vcheck_bolero_mode`] for the sentinel-vs-attribute resolution order.
 pub fn impl_fn_vcheck_bolero_mode(f: &verus_syn::ImplItemFn) -> Option<VcheckBoleroMode> {
-    if let Some(mode) = bolero_mode_from_doc_sentinel(&f.attrs) {
-        return Some(mode);
-    }
-    f.attrs
-        .iter()
-        .find(|a| attr_is(a, "vcheck"))
-        .and_then(parse_marker_bolero_mode)
+    vcheck_bolero_mode_from_attrs(&f.attrs)
 }
 
-
-/// Stamp a `#[doc = "verus_spec_check::backend = <name>"]` sentinel on the item when
-/// its `#[vcheck(...)]` selected a non-default backend. No-op when no `#[vcheck]`
-/// attribute is present or the backend is the default `Proptest`.
 pub fn stamp_backend_sentinel_item(item: &mut Item) {
     let backend = item_vcheck_backend(item);
     stamp_backend_sentinel_on_attrs(item_attrs_mut(item), backend);
 }
 
-/// Same as [`stamp_backend_sentinel_item`] but for impl-fn items.
 pub fn stamp_backend_sentinel_impl_fn(f: &mut verus_syn::ImplItemFn) {
     let backend = impl_fn_vcheck_backend(f);
     stamp_backend_sentinel_on_attrs(Some(&mut f.attrs), backend);
 }
 
-/// Push the backend doc sentinel onto the given attrs slot. No-op for the
-/// default `Proptest` (which carries no information that needs to survive a
-/// strip) and for items without an attribute slot.
 pub fn stamp_backend_sentinel_on_attrs(attrs: Option<&mut Vec<Attribute>>, backend: VcheckBackend) {
     let attrs = match attrs {
         Some(a) => a,
@@ -365,7 +245,7 @@ pub fn stamp_backend_sentinel_on_attrs(attrs: Option<&mut Vec<Attribute>>, backe
     };
     let token = match backend {
         VcheckBackend::Bolero => "bolero",
-        // Proptest is the engine default; no need to materialize.
+        // engine default, nothing to stamp
         VcheckBackend::Proptest => return,
     };
     let doc_value = format!("{BACKEND_DOC_PREFIX}{token}");
@@ -373,9 +253,6 @@ pub fn stamp_backend_sentinel_on_attrs(attrs: Option<&mut Vec<Attribute>>, backe
     attrs.push(attr);
 }
 
-/// Recover the backend from a doc-comment sentinel attribute. Returns `None`
-/// when no sentinel is present (callers fall back to scanning the original
-/// `#[vcheck(...)]` attribute, if any).
 pub fn backend_from_doc_sentinel(attrs: &[Attribute]) -> Option<VcheckBackend> {
     for a in attrs {
         let mnv = match &a.meta {
@@ -400,22 +277,16 @@ pub fn backend_from_doc_sentinel(attrs: &[Attribute]) -> Option<VcheckBackend> {
     None
 }
 
-/// Stamp a `#[doc = "verus_spec_check::bolero::mode = <mode>"]` sentinel on the item
-/// when its `#[vcheck(...)]` selected a bolero mode. No-op for the proptest
-/// backend (no bolero mode) and for items without an attribute slot.
 pub fn stamp_bolero_mode_sentinel_item(item: &mut Item) {
     let mode = item_vcheck_bolero_mode(item);
     stamp_bolero_mode_sentinel_on_attrs(item_attrs_mut(item), mode);
 }
 
-/// Same as [`stamp_bolero_mode_sentinel_item`] but for impl-fn items.
 pub fn stamp_bolero_mode_sentinel_impl_fn(f: &mut verus_syn::ImplItemFn) {
     let mode = impl_fn_vcheck_bolero_mode(f);
     stamp_bolero_mode_sentinel_on_attrs(Some(&mut f.attrs), mode);
 }
 
-/// Push the bolero-mode doc sentinel onto the given attrs slot. No-op for
-/// `None` (proptest backend) and for items without an attribute slot.
 pub fn stamp_bolero_mode_sentinel_on_attrs(
     attrs: Option<&mut Vec<Attribute>>,
     mode: Option<VcheckBoleroMode>,
@@ -434,8 +305,6 @@ pub fn stamp_bolero_mode_sentinel_on_attrs(
     attrs.push(attr);
 }
 
-/// Recover the bolero mode from a doc-comment sentinel attribute. Returns
-/// `None` when no sentinel is present.
 pub fn bolero_mode_from_doc_sentinel(attrs: &[Attribute]) -> Option<VcheckBoleroMode> {
     for a in attrs {
         let mnv = match &a.meta {
@@ -461,18 +330,13 @@ pub fn bolero_mode_from_doc_sentinel(attrs: &[Attribute]) -> Option<VcheckBolero
     None
 }
 
-/// Push the assume-spec-target doc sentinel onto `attrs`. `target_path` is
-/// the rendered path the assume_specification names (e.g.
-/// `u32::checked_add`, `<[u8]>::binary_search`), whitespace-normalized.
+/// `target_path` is the whitespace-normalized path, e.g. `<[u8]>::binary_search`.
 pub fn stamp_assume_spec_target_on_attrs(attrs: &mut Vec<Attribute>, target_path: &str) {
     let doc_value = format!("{ASSUME_SPEC_TARGET_DOC_PREFIX}{target_path}");
     let attr: Attribute = verus_syn::parse_quote! { #[doc = #doc_value] };
     attrs.push(attr);
 }
 
-/// Recover the assume-spec target path from a doc-comment sentinel. Returns
-/// `None` when no sentinel is present (the fn is not an assume_specification
-/// wrapper).
 pub fn assume_spec_target_from_doc_sentinel(attrs: &[Attribute]) -> Option<String> {
     for a in attrs {
         let mnv = match &a.meta {
@@ -539,11 +403,7 @@ pub fn assume_spec_type_params_from_doc_sentinel(attrs: &[Attribute]) -> Vec<Str
     Vec::new()
 }
 
-/// Stamp `#[doc = "verus_spec_check::skip_regular_harness"]` onto the given attrs
-/// slot. Used when an item is folded into the engine block solely because
-/// of an inline `#[vcheck] assert(...)`; the downstream classify pass reads
-/// the sentinel to suppress the regular `vcheck_<fn>` harness while still
-/// emitting the inline-assert harness.
+/// For items folded only for an inline `#[vcheck] assert`: suppresses the regular harness.
 pub fn stamp_skip_regular_harness_on_attrs(attrs: Option<&mut Vec<Attribute>>) {
     let attrs = match attrs {
         Some(a) => a,
@@ -554,8 +414,6 @@ pub fn stamp_skip_regular_harness_on_attrs(attrs: Option<&mut Vec<Attribute>>) {
     attrs.push(attr);
 }
 
-/// True iff `attrs` contains the skip-regular-harness sentinel stamped by
-/// [`stamp_skip_regular_harness_on_attrs`].
 pub fn attrs_have_skip_regular_harness_sentinel(attrs: &[Attribute]) -> bool {
     for a in attrs {
         let mnv = match &a.meta {
@@ -633,10 +491,7 @@ mod miri_mode_tests {
             #[vcheck(miri = "skip")]
             fn dummy() {}
         };
-        // Read mode before strip.
         assert_eq!(item_vcheck_miri_mode(&item), VcheckMiriMode::Skip);
-        // Stamp sentinel and strip the original `#[vcheck]` attribute. After
-        // strip, `item_vcheck_miri_mode` must still report `Skip`.
         stamp_miri_mode_sentinel_item(&mut item);
         strip_attr_item(&mut item, "vcheck");
         assert_eq!(item_vcheck_miri_mode(&item), VcheckMiriMode::Skip);
@@ -650,8 +505,6 @@ mod miri_mode_tests {
             fn dummy() {}
         };
         assert_eq!(item_vcheck_miri_mode(&item), VcheckMiriMode::Auto);
-        // Auto stamps nothing; after strip the item should still resolve
-        // to `Auto` (via the fallback path's failure to find `#[vcheck]`).
         stamp_miri_mode_sentinel_item(&mut item);
         strip_attr_item(&mut item, "vcheck");
         assert_eq!(item_vcheck_miri_mode(&item), VcheckMiriMode::Auto);
@@ -708,8 +561,6 @@ mod backend_tests {
             fn dummy() {}
         };
         assert_eq!(item_vcheck_backend(&item), VcheckBackend::Bolero);
-        // Stamp sentinel and strip the original `#[vcheck]`. The backend must
-        // survive the strip via the doc sentinel.
         stamp_backend_sentinel_item(&mut item);
         strip_attr_item(&mut item, "vcheck");
         assert_eq!(item_vcheck_backend(&item), VcheckBackend::Bolero);
@@ -723,8 +574,6 @@ mod backend_tests {
             fn dummy() {}
         };
         assert_eq!(item_vcheck_backend(&item), VcheckBackend::Proptest);
-        // Proptest (default) stamps nothing; after strip it still resolves
-        // to Proptest via the fallback path.
         stamp_backend_sentinel_item(&mut item);
         strip_attr_item(&mut item, "vcheck");
         assert_eq!(item_vcheck_backend(&item), VcheckBackend::Proptest);
@@ -780,12 +629,6 @@ mod assume_spec_target_sentinel_tests {
 
 #[cfg(test)]
 mod mode_tests {
-    //! The user-facing `#[vcheck(mode = "proptest" | "fuzz" | "kani")]` selector.
-    //! `mode` resolves to a backend (`proptest` -> Proptest, `fuzz`/`kani` ->
-    //! Bolero) plus a bolero-mode tag (`fuzz`/`kani`), and takes precedence
-    //! over the legacy `backend` key. Both spellings round-trip through the
-    //! doc sentinels that survive the `#[vcheck]` strip.
-
     use super::{
         item_vcheck_backend, item_vcheck_bolero_mode, parse_marker_backend, parse_marker_bolero_mode,
         stamp_backend_sentinel_item, stamp_bolero_mode_sentinel_item, strip_attr_item, VcheckBackend,
@@ -829,7 +672,6 @@ mod mode_tests {
 
     #[test]
     fn mode_takes_precedence_over_backend() {
-        // `mode` wins over a conflicting `backend` key.
         let attr: verus_syn::Attribute =
             parse_quote! { #[vcheck(backend = "proptest", mode = "fuzz")] };
         assert_eq!(parse_marker_backend(&attr), VcheckBackend::Bolero);
@@ -838,7 +680,6 @@ mod mode_tests {
 
     #[test]
     fn legacy_backend_bolero_maps_to_fuzz_mode() {
-        // Back-compat: the pre-`mode` spelling implies the general fuzz mode.
         let attr: verus_syn::Attribute = parse_quote! { #[vcheck(backend = "bolero")] };
         assert_eq!(parse_marker_backend(&attr), VcheckBackend::Bolero);
         assert_eq!(parse_marker_bolero_mode(&attr), Some(VcheckBoleroMode::Fuzz));
@@ -860,8 +701,6 @@ mod mode_tests {
         };
         assert_eq!(item_vcheck_backend(&item), VcheckBackend::Bolero);
         assert_eq!(item_vcheck_bolero_mode(&item), Some(VcheckBoleroMode::Fuzz));
-        // Stamp both sentinels (as preprocess does) then strip `#[vcheck]`. Both
-        // the backend and the bolero mode must survive via the doc sentinels.
         stamp_backend_sentinel_item(&mut item);
         stamp_bolero_mode_sentinel_item(&mut item);
         strip_attr_item(&mut item, "vcheck");

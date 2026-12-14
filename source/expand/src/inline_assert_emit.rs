@@ -1,32 +1,6 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
-// `#[vcheck_cov_mutate]` emission
-// ---------------------------------------------------------------------------
-
-/// Build the inline-assert test-module contents for a `Classified`
-/// with non-empty `inline_assert_targets`. Returns an empty token
-/// stream when no targets are present.
-///
-/// For each path-form target (`#[vcheck] assert(P)`):
-///   - Emits a parallel "checker" fn `__vcheck_assert_<idx>_<encfn>` with
-///     the targeted `assert(P)` rewritten to a panicking check.
-///   - Emits a `#[test] fn __vcheck_assert_<encfn>_at_lineN(...)`
-///     produced via `emit_harness_with_flavor` in
-///     `HarnessFlavor::InlineAssertChecker` mode. The harness samples
-///     the enclosing fn's parameters (with `prop_assume!` for
-///     requires-clauses) and calls the checker fn. A panic from the
-///     checker is the failure signal, caught and shrunk by proptest.
-///
-/// For each forall-form target (`#[vcheck] assert forall |...| ... by { }`):
-///   - Emits a self-contained `#[test] fn __vcheck_assert_forall_<encfn>_at_lineN()`
-///     that builds a proptest strategy from the binders' types and
-///     evaluates the predicate (or `implies`-form antecedent -> consequent).
-///
-/// Path-form harnesses skip targets whose enclosing fn is not
-/// `#[vcheck]`-able (e.g. has `Tracked` parameters); we surface a
-/// diagnostic via `compile_error!`. Forall-form harnesses don't
-/// depend on the enclosing fn's shape.
+/// Inline-assert harnesses: path-form via a panicking checker fn, forall-form standalone.
 pub fn emit_inline_assert_block(classified: &Classified) -> Result<TokenStream2, Error> {
     if classified.inline_assert_targets.is_empty() {
         return Ok(quote! {});
@@ -38,9 +12,7 @@ pub fn emit_inline_assert_block(classified: &Classified) -> Result<TokenStream2,
     for ctx in &classified.inline_assert_targets {
         match &ctx.target.kind {
             crate::vcheck_assert::InlineAssertKind::Path { .. } => {
-                // Path-form: needs the enclosing ContractTarget to
-                // build the harness. If we couldn't find one, the
-                // assert is in a fn that isn't `#[vcheck]`-able.
+                // No enclosing target means the fn isn't `#[vcheck]`-able.
                 let enclosing = match &ctx.enclosing {
                     Some(e) => e,
                     None => {
@@ -59,15 +31,10 @@ pub fn emit_inline_assert_block(classified: &Classified) -> Result<TokenStream2,
                     }
                 };
 
-                // Build the checker fn: clone the enclosing fn's body,
-                // rewrite the targeted assert to a panicking check.
-                // The fn is emitted at module scope (free fn shape).
                 let (checker_fn_ident, test_fn_ident, checker_ts) =
                     emit_inline_assert_checker_fn(enclosing, &ctx.target)?;
                 checker_fns.push(checker_ts);
 
-                // Build the harness via emit_harness_with_flavor with
-                // the new InlineAssertChecker flavor.
                 let mut counter = 0u64;
                 let harness = emit_harness_with_flavor(
                     enclosing,
@@ -78,14 +45,11 @@ pub fn emit_inline_assert_block(classified: &Classified) -> Result<TokenStream2,
                     HarnessFlavor::InlineAssertChecker {
                         checker_fn: checker_fn_ident,
                         test_name: test_fn_ident,
-                        enclosing_is_method: matches!(enclosing, ContractTarget::Method { .. }),
                     },
                 )?;
                 harnesses.push(harness.harness_tokens);
             }
             crate::vcheck_assert::InlineAssertKind::Forall { .. } => {
-                // Forall-form: standalone harness, no enclosing fn
-                // dependency. Emit directly.
                 let harness = emit_inline_assert_forall_harness(
                     &ctx.target,
                     &classified.spec_fn_names,
@@ -102,12 +66,7 @@ pub fn emit_inline_assert_block(classified: &Classified) -> Result<TokenStream2,
     })
 }
 
-/// Build the parallel "checker" fn for a path-form inline assert.
-/// Returns `(checker_fn_ident, test_fn_ident, fn_tokens)`.
-///
-/// The checker fn is the enclosing fn's body with the targeted
-/// `assert(P)` rewritten to a panicking check. Other asserts in the
-/// body remain `assert(...)` and erase to no-ops at `cargo test` time.
+/// Enclosing fn body with only the targeted assert made panicking; other asserts erase to no-ops.
 pub fn emit_inline_assert_checker_fn(
     enclosing: &ContractTarget,
     target: &crate::vcheck_assert::InlineAssertTarget,
@@ -129,11 +88,7 @@ pub fn emit_inline_assert_checker_fn(
         ContractTarget::Method { method, .. } => method.block.clone(),
     };
 
-    // Find the assert by source line and rewrite it. We use line-based
-    // matching because the body has already had `#[vcheck]` stripped
-    // before we got here (the discovery pass mutates passthrough_items),
-    // so the cloned ContractTarget body may or may not still carry the
-    // attribute depending on which clone-vs-original path was used.
+    // Match by line: the cloned body may or may not still carry `#[vcheck]`.
     let applied = crate::vcheck_assert::rewrite_path_assert_at_line(&mut body, line, idx, &panic_msg);
     if !applied {
         return Err(Error::new(
@@ -158,23 +113,11 @@ pub fn emit_inline_assert_checker_fn(
     Ok((checker_fn_ident, test_fn_ident, fn_ts))
 }
 
-/// Sanitize a `Type::name` / `fn_name` label into a valid Rust ident
-/// suffix. Replaces `::` with `_` so we get
-/// `__vcheck_assert_Counter_step` rather than the invalid
-/// `__vcheck_assert_Counter::step`.
 pub fn sanitize_label(s: &str) -> String {
     s.replace("::", "_")
 }
 
-/// A self-contained `#[test]` for a forall-form `#[vcheck] assert
-/// forall |x: T| P(x) [implies Q(x)] by { }`
-///
-/// The harness:
-///   - Builds a proptest strategy tuple from the binders' declared
-///     types via the existing `ParamShape` classification.
-///   - Samples the binders, evaluates `P` (or `P` as antecedent and
-///     `Q` as consequent for the implies form).
-///   - Reports a counterexample on first failure.
+/// Standalone proptest `#[test]` for `assert forall |x: T| P(x) [implies Q(x)]`.
 pub fn emit_inline_assert_forall_harness(
     target: &crate::vcheck_assert::InlineAssertTarget,
     _spec_fn_names: &HashSet<String>,
@@ -193,9 +136,6 @@ pub fn emit_inline_assert_forall_harness(
     let encfn_label = sanitize_label(&target.enclosing_fn_label);
     let test_fn_ident: Ident = format_ident!("__vcheck_assert_forall_{}_at_line{}", encfn_label, line);
 
-    // Build the strategy tuple from the binder types, using the same
-    // shape-classification path as regular `#[vcheck]` parameters. We
-    // reject any binder type whose `ParamShape` we can't sample.
     let mut strategy_exprs: Vec<TokenStream2> = Vec::new();
     let mut binder_idents: Vec<Ident> = Vec::new();
     let mut binder_types: Vec<TokenStream2> = Vec::new();
@@ -212,8 +152,6 @@ pub fn emit_inline_assert_forall_harness(
                 ),
             )
         })?;
-        // Use the same simple `vcheck_strategy::<T>()` path used for
-        // unconstrained ordinary params.
         strategy_exprs.push(quote! {
             ::verus_spec_check::vcheck_strategy::<#ty>()
         });
@@ -227,9 +165,8 @@ pub fn emit_inline_assert_forall_harness(
     );
 
     let body = match implies {
-        // implies form: predicate is the antecedent, implies is the consequent.
         Some(consequent) => quote! {
-            // Antecedent false -> discard (don't count as failure).
+            // False antecedent discards rather than fails.
             if !{ #predicate } {
                 return Err(::verus_spec_check::proptest::test_runner::TestCaseError::reject(
                     "antecedent rejected"
@@ -242,7 +179,6 @@ pub fn emit_inline_assert_forall_harness(
             }
             Ok(())
         },
-        // simple form: just check the predicate.
         None => quote! {
             if !{ #predicate } {
                 return Err(::verus_spec_check::proptest::test_runner::TestCaseError::fail(

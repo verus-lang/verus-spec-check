@@ -1,53 +1,5 @@
-//! Kani proof orchestration for `#[vcheck(mode = "kani")]` — makes plain
-//! `cargo test` drive `cargo kani --tests` so the kani tier lives under
-//! the same one-command interface as every other mode.
-//!
-//! ## Architecture
-//!
-//! Kani cannot run in-process: it is a separate compilation pipeline
-//! (the whole crate graph is recompiled through kani's codegen into
-//! CBMC's input language), so a normally-compiled test binary has no
-//! model of itself to check. Instead, when an expansion block contains
-//! kani-mode targets the macro emits ONE aggregating test,
-//! `__vcheck_kani_report`, which calls [`run_kani_report`]:
-//!
-//!  1. probe `cargo kani --version` (fail LOUDLY with setup
-//!     instructions when missing — you wrote `mode = "kani"`, so a
-//!     machine that can't prove it must go red, not silently green);
-//!  2. spawn `cargo kani --tests` once, in a dedicated scratch
-//!     `CARGO_TARGET_DIR` (kani's codegen must not thrash the primary
-//!     build cache);
-//!  3. parse per-harness `VERIFICATION:- SUCCESSFUL / FAILED` blocks;
-//!  4. print a report and panic if any expected harness was refuted —
-//!     or never appeared (an expected proof that didn't run must not
-//!     pass vacuously).
-//!
-//! The report test is emitted under
-//! `cfg(not(any(fuzzing_*, kani)))`, which yields two structural
-//! guarantees: the kani side build (compiled with `--cfg kani`)
-//! cannot contain the test that spawns kani, so re-entrancy is
-//! impossible by construction; and cargo-bolero's target discovery
-//! (which executes tests) never trips a minutes-long proof run.
-//!
-//! Multiple `verus!` blocks each emit their own report test, but all
-//! run in one test process: a process-global [`OnceLock`] runs the
-//! side build once and every report test checks its own harness
-//! subset against the cached results.
-//!
-//! ## Environment knobs
-//!
-//! - `VERUS_SPEC_CHECK_KANI=0` — explicit opt-out: the report prints a
-//!   "disabled" note and passes. Distinct from missing-kani, which
-//!   fails.
-//! - `VERUS_SPEC_CHECK_KANI_TIMEOUT` — wall-clock seconds for the whole
-//!   `cargo kani --tests` run (default: none). On expiry the child is
-//!   killed and the report fails with the partial output.
-//! - `VERUS_SPEC_CHECK_KANI_INSTALL=1` — on a missing-kani probe, run
-//!   `cargo install --locked kani-verifier` + `cargo kani setup`
-//!   before failing. Opt-in only: a test that silently downloads a
-//!   toolchain is not an acceptable default.
-//! - `VERUS_SPEC_CHECK_KANI_QUIET=1` — report to stderr (obeying cargo's
-//!   capture) instead of `/dev/tty`.
+//! Makes `cargo test` drive one `cargo kani --tests` side run for `#[vcheck(mode = "kani")]` targets.
+//! Knobs: `VERUS_SPEC_CHECK_KANI=0` (opt out), `_TIMEOUT` (secs), `_INSTALL=1` (self-install), `_QUIET=1` (stderr).
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -56,38 +8,24 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// Outcome of one kani harness, parsed from the side run.
 #[derive(Clone, Debug)]
 pub struct HarnessResult {
-    /// Full harness path as kani printed it (e.g.
-    /// `__verus_spec_check_0::vcheck_safe_add`).
+    /// Full path as kani prints it, e.g. `__verus_spec_check_0::vcheck_safe_add`.
     pub path: String,
-    /// `true` = `VERIFICATION:- SUCCESSFUL`.
     pub verified: bool,
-    /// `Verification Time: ...` line, when present (display only).
+    /// Display only.
     pub time: Option<String>,
 }
 
-/// Cached result of the once-per-process side run: harness results
-/// keyed by full path, or the human-readable reason the run couldn't
-/// happen. `None` in the Ok position of the outer map is never used;
-/// the Err string is reported (and panicked) by every report test.
+/// Shared across all report tests in the process so the side build runs once.
 static SIDE_RUN: OnceLock<Result<BTreeMap<String, HarnessResult>, String>> = OnceLock::new();
 
-/// Entry point invoked by the macro-emitted `__vcheck_kani_report` test.
-/// `expected` holds the bare harness fn names of THIS expansion
-/// block's kani-mode targets (`vcheck_<fn>` / `vcheck_<Self>_<fn>`); kani
-/// reports full module paths, so matching is on the `::<name>` suffix.
-///
-/// Panics (failing the test) when kani is unavailable, the side run
-/// breaks, any expected harness is refuted, or any expected harness
-/// never appeared in kani's output.
+/// Matches `expected` bare names by `::<name>` suffix; panics if kani is missing, any harness is refuted, or any never ran.
 pub fn run_kani_report(crate_dir: &str, expected: &[&str]) {
     if expected.is_empty() {
         return;
     }
-    // Explicit opt-out: pass with a note. This is the ONLY silent-ish
-    // path, and it requires the user to have set the knob themselves.
+    // Only passing path without proof; requires an explicit user opt-out.
     if std::env::var("VERUS_SPEC_CHECK_KANI").as_deref() == Ok("0") {
         eprintln!(
             "verus_spec_check: kani tier disabled (VERUS_SPEC_CHECK_KANI=0) — {} `mode = \"kani\"` \
@@ -102,7 +40,6 @@ pub fn run_kani_report(crate_dir: &str, expected: &[&str]) {
         .as_ref()
         .unwrap_or_else(|why| panic!("verus_spec_check: kani tier failed: {why}"));
 
-    // Match each expected bare name against the full paths.
     let mut report = String::new();
     report.push_str("kani proof report (mode = \"kani\")\n");
     report.push_str("──────────────────────────────────\n");
@@ -148,14 +85,10 @@ pub fn run_kani_report(crate_dir: &str, expected: &[&str]) {
     }
 }
 
-/// The once-per-process `cargo kani --tests` side run.
 fn side_run(crate_dir: &str) -> Result<BTreeMap<String, HarnessResult>, String> {
     probe_or_install()?;
 
-    // Scratch target dir under the user's target root (same convention
-    // as the covext side profile): kani's codegen artifacts must not
-    // thrash the primary cache, and one scratch dir serves repeated
-    // runs so only the first is slow.
+    // Separate target dir so kani codegen does not thrash the primary cache.
     let base = std::env::var("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("target"));
@@ -176,8 +109,7 @@ fn side_run(crate_dir: &str) -> Result<BTreeMap<String, HarnessResult>, String> 
         .spawn()
         .map_err(|e| format!("spawn `cargo kani --tests`: {e}"))?;
 
-    // Wall-clock cap, when requested. Reading the pipes AFTER wait
-    // risks deadlock on full pipe buffers, so drain them on threads.
+    // Drain pipes on threads; reading after wait can deadlock on full buffers.
     let timeout: Option<Duration> = std::env::var("VERUS_SPEC_CHECK_KANI_TIMEOUT")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -222,8 +154,7 @@ fn side_run(crate_dir: &str) -> Result<BTreeMap<String, HarnessResult>, String> 
 
     let results = parse_kani_output(&combined);
 
-    // A run that produced NO harness results and failed is a build /
-    // setup problem, not a refutation — surface the output tail.
+    // No results plus failure is a build/setup problem, not a refutation.
     if results.is_empty() {
         let tail: String = combined
             .lines()
@@ -242,8 +173,6 @@ fn side_run(crate_dir: &str) -> Result<BTreeMap<String, HarnessResult>, String> 
     Ok(results)
 }
 
-/// Probe for cargo-kani; optionally self-install when
-/// `VERUS_SPEC_CHECK_KANI_INSTALL=1`.
 fn probe_or_install() -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let probe = |cargo: &str| {
@@ -288,18 +217,7 @@ fn probe_or_install() -> Result<(), String> {
     )
 }
 
-/// Parse `cargo kani --tests` output into per-harness results.
-///
-/// Shape (kani 0.6x):
-/// ```text
-/// Checking harness __verus_spec_check_0::vcheck_safe_add...
-/// ...
-/// VERIFICATION:- SUCCESSFUL
-/// Verification Time: 0.32s
-/// ```
-/// The `Checking harness` line opens a block; the next
-/// `VERIFICATION:-` line closes it. Anything outside blocks is
-/// ignored.
+/// Expects kani 0.6x `Checking harness X...` opening a block and `VERIFICATION:-` closing it.
 fn parse_kani_output(out: &str) -> BTreeMap<String, HarnessResult> {
     let mut results = BTreeMap::new();
     let mut current: Option<String> = None;
@@ -328,17 +246,11 @@ fn parse_kani_output(out: &str) -> BTreeMap<String, HarnessResult> {
             }
         }
     }
-    // `Verification Time` prints AFTER the verdict line; a second pass
-    // attaching times would need block tracking — instead accept the
-    // pre-verdict capture when present and let the trailing time of the
-    // LAST harness attach on the next `Checking harness` reset. Times
-    // are display-only, so best-effort is fine.
+    // Times are display-only, so best-effort attachment is fine.
     results
 }
 
-/// Report printing: /dev/tty by default so `cargo test` shows it
-/// inline; stderr in quiet mode (same convention as the cov_fuzz and
-/// cov_mutate reporters).
+/// `/dev/tty` by default so `cargo test` shows it inline; stderr in quiet mode.
 fn print_report(s: &str) {
     #[cfg(unix)]
     if std::env::var("VERUS_SPEC_CHECK_KANI_QUIET").as_deref() != Ok("1") {
@@ -378,7 +290,6 @@ Complete - 1 successfully verified harnesses, 1 failures, 2 total.";
     #[test]
     fn ignores_noise_outside_blocks() {
         let out = "Compiling foo\nVERIFICATION:- SUCCESSFUL\nwarning: bar";
-        // A verdict with no opening `Checking harness` line is dropped.
         assert!(parse_kani_output(out).is_empty());
     }
 }
