@@ -1,10 +1,8 @@
 mod common;
 use common::*;
 
-// SOUND: predicate params and single application.
 test_vcheck_one_file! {
     #[test] sound_pred_application vcheck_code! {
-        // Smoke: predicate params are sampleable; contract ignores pred.
         #[vcheck]
         #[verifier::external_body]
         pub fn pred_smoke(x: u32, pred: impl Fn(&u32) -> bool) -> (r: bool)
@@ -14,9 +12,6 @@ test_vcheck_one_file! {
             pred(&x)
         }
 
-        // `call_ensures` on the actual result: true for the whole sampled
-        // family (pure preds give a tight contract; stateful ones have
-        // the call recorded in the trace)
         #[vcheck]
         #[verifier::external_body]
         pub fn pred_apply(x: u32, pred: impl Fn(&u32) -> bool) -> (r: bool)
@@ -26,7 +21,6 @@ test_vcheck_one_file! {
             pred(&x)
         }
 
-        // Method-form spelling of the same contract.
         #[vcheck]
         #[verifier::external_body]
         pub fn pred_apply_method_form(x: u32, pred: impl Fn(&u32) -> bool) -> (r: bool)
@@ -40,10 +34,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::Pass { harnesses: 3 }
 }
 
-// SOUND `Vec::all_`: one-directional implications. `res == true` claims a
-// pred-true fact for every element (all were actually called);
-// `res == false` claims a pred-false fact for the one failing call.
-// Neither direction over-assumes determinism.
+// One-directional implications do not over-assume predicate determinism.
 test_vcheck_one_file! {
     #[test] sound_vec_all vcheck_code! {
         #[vcheck]
@@ -62,13 +53,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::Pass { harnesses: 1 }
 }
 
-// UNSOUND counterpart: The `<==` direction over-assumes
-// predicate determinism. For a stateful
-// (interior-mutability) predicate a caller can witness
-// call_ensures(pred, (&e,), true) from a direct call while a later
-// all_() observes false. The harness samples such predicates (VcheckPred's
-// Budget kind), primes them once per element, and refutes the
-// equivalence.
+// The `<==` direction is refuted by sampled stateful predicates.
 test_vcheck_one_file! {
     #[test] unsound_vec_all_biconditional vcheck_code! {
         #[vcheck]
@@ -85,15 +70,9 @@ test_vcheck_one_file! {
     } => HarnessOutcome::FailsHarness
 }
 
-// ---------------------------------------------------------------------------
-// Iterator mid-states. These need `vcheck_code_raw!`: the trait + impl live
-// outside `verus!`, and the `assume_specification` sits in a nested
-// module.
-// ---------------------------------------------------------------------------
+// Iterator mid-states need `vcheck_code_raw!` since the trait impl lives outside `verus!`.
 
-// SOUND: quantifies over the REMAINING elements
-// (`old(s)@.1.skip(old(s)@.0)`) — what the executable all() actually
-// visits. Passes at every sampled cursor position.
+// Quantifying over the remaining elements passes at every sampled cursor.
 test_vcheck_one_file! {
     #[test] sound_iter_all_remaining vcheck_code_raw! {
         #![allow(unused_imports)]
@@ -134,12 +113,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::Pass { harnesses: 1 }
 }
 
-// UNSOUND counterpart: quantifies over the FULL sequence. vstd models
-// slice iterators as (index, full_seq) with `next` leaving the seq
-// unchanged, so `old(s)@.1` includes elements the executable all()
-// (which visits only the remainder) never saw. Any sampled cursor > 0
-// over a non-trivial collection, with a pred false on a consumed
-// element, refutes the `res ==> ...` clause.
+// The full sequence includes already-consumed elements, so a cursor > 0 refutes it.
 test_vcheck_one_file! {
     #[test] unsound_iter_all_full_seq vcheck_code_raw! {
         #![allow(unused_imports)]
@@ -178,7 +152,6 @@ test_vcheck_one_file! {
     } => HarnessOutcome::FailsHarness
 }
 
-// SOUND Keys::any_ — remaining-keys form.
 test_vcheck_one_file! {
     #[test] sound_keys_any_remaining vcheck_code_raw! {
         #![allow(unused_imports)]
@@ -220,11 +193,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::Pass { harnesses: 1 }
 }
 
-// UNSOUND counterpart: same full-sequence over-claim on the `!res`
-// branch. After a next(), a pred TRUE on the consumed key and false on
-// the remaining ones makes any_() return false while
-// `!res ==> all(... false)` claims a pred-false fact about the consumed
-// key.
+// Same full-sequence over-claim, on the `!res` branch.
 test_vcheck_one_file! {
     #[test] unsound_keys_any_full_seq vcheck_code_raw! {
         #![allow(unused_imports)]

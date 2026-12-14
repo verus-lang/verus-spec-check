@@ -1,7 +1,6 @@
 use super::*;
 
-/// Conflict info for diagnostics: which sibling item, and the two
-/// disagreeing instantiations encountered.
+/// Two disagreeing instantiations of one sibling item.
 #[derive(Debug)]
 pub struct InstantiationConflict {
     pub item_idx: usize,
@@ -10,19 +9,12 @@ pub struct InstantiationConflict {
     pub second: Subst,
 }
 
-/// Result of the generics-aware closure pass.
 pub struct ClosureResult {
-    /// Per-item subst (empty for non-generic items).
     pub chosen: HashMap<usize, Subst>,
-    /// Disagreeing instantiations encountered during the walk.
     pub conflicts: Vec<InstantiationConflict>,
 }
 
-/// Build a substitution from a positional list of concrete type args,
-/// mapping the callee's type-param names to those args. If `args` is
-/// shorter than `params`, fall back to inheriting the caller's binding by
-/// matching param names (so `nonzero<T>(...)` reached from `check<T = u32>`
-/// inherits `T = u32` even when the callsite has no turbofish).
+/// Missing positional args inherit the caller's binding by name (no turbofish needed).
 pub fn subst_from_args(params: &[Ident], args: &[Type], caller_subst: &Subst) -> Subst {
     let mut map = HashMap::new();
     for (i, p) in params.iter().enumerate() {
@@ -35,21 +27,12 @@ pub fn subst_from_args(params: &[Ident], args: &[Type], caller_subst: &Subst) ->
             map.insert(key, t.clone());
         }
     }
-    // Propagate the caller's const-generic substitutions verbatim — there
-    // is no positional `args`-style binding for const generics in our
-    // closure walk yet (we don't track the path of the call's turbofish
-    // const args), so the safest and most useful behavior is to inherit
-    // the caller's consts unchanged. When const generics are used by name
-    // inside the callee item, the inherited map drives them to the same
-    // value as in the caller.
+    // Const generics have no positional binding yet, so inherit the caller's.
     let consts = caller_subst.consts.clone();
     Subst { map, consts }
 }
 
-/// Generics-aware closure: like `compute_closure` but propagates
-/// substitutions along the call/reference graph. The return preserves a
-/// per-item subst so the engine emits monomorphized versions of generic
-/// items folded by `#[vcheck]` callsites.
+/// Like `compute_closure` but tracks per-item substs so generic items monomorphize.
 pub fn compute_closure_with_substs(
     seeds: Vec<(String, Vec<Type>, Subst)>,
     externally_provided: &HashSet<String>,
@@ -59,26 +42,18 @@ pub fn compute_closure_with_substs(
     let mut chosen: HashMap<usize, Subst> = HashMap::new();
     let mut conflicts: Vec<InstantiationConflict> = Vec::new();
     let mut chosen_types: HashSet<String> = HashSet::new();
-    // Worklist entries: (name, callsite type-args, caller subst).
     let mut worklist: Vec<(String, Vec<Type>, Subst)> = seeds;
-    // Already-explored (name, subst-fingerprint) pairs.
     let mut seen: HashSet<(String, String)> = HashSet::new();
 
     while let Some((name, args, caller)) = worklist.pop() {
-        // Resource-native names (PPtr / PointsTo / ...) are handled by the
-        // harness emitter's linear-resource path, never by sibling folding
-        // (see `is_resource_native_ident`).
+        // Resource-native names go through the linear-resource path, never folded.
         if is_resource_native_ident(&name) {
             continue;
         }
-        // Routed spec carriers (Seq/Set/Map/Multiset): the exec_spec
-        // rewriter lowers their method calls to runtime exec models, so
-        // their sibling definitions must not be folded (see
-        // `is_routed_spec_carrier`).
+        // exec_spec lowers routed carriers (Seq/Set/Map/Multiset) itself; never fold them.
         if is_routed_spec_carrier(&name) {
             continue;
         }
-        // Resolve args under caller subst before further use.
         let resolved_args: Vec<Type> = args
             .iter()
             .map(|t| resolve_type_under(t, &caller))
@@ -94,14 +69,11 @@ pub fn compute_closure_with_substs(
             continue;
         }
 
-        // Option 1 (see `compute_closure`): an `external_vcheck_provide!` stub
-        // overrides sibling folding — don't fold `name`'s definition here
-        // either.
+        // An `external_vcheck_provide!` stub overrides sibling folding.
         if externally_provided.contains(&name) {
             continue;
         }
 
-        // Try to resolve as a sibling type.
         if let Some(&def_idx) = index.type_defs.get(&name) {
             let params = index
                 .type_params_by_idx
@@ -117,13 +89,11 @@ pub fn compute_closure_with_substs(
                 &mut conflicts,
             );
             chosen_types.insert(name.clone());
-            // Recurse into field types under the new subst.
             let mut refs = Vec::<(String, Vec<Type>)>::new();
             collect_type_field_typed_refs(&items[def_idx], &mut refs);
             for (n, a) in refs {
                 worklist.push((n, a, new_subst.clone()));
             }
-            // Pull in inherent impls.
             if let Some(impl_idxs) = index.type_impls.get(&name) {
                 for &ix in impl_idxs {
                     let impl_params = index
@@ -131,11 +101,6 @@ pub fn compute_closure_with_substs(
                         .get(&ix)
                         .cloned()
                         .unwrap_or_default();
-                    // For an `impl<V> Stack<V>` block, the impl's params line
-                    // up positionally with the type's params via the Self
-                    // type's type-args. Use the new_subst (which already maps
-                    // the type's params to concrete types) to derive the
-                    // impl's subst.
                     let impl_subst = derive_impl_subst(&impl_params, &items[ix], &new_subst);
                     record_subst(
                         ix,
@@ -153,7 +118,6 @@ pub fn compute_closure_with_substs(
             }
         }
 
-        // Sibling free fn.
         if let Some(&fn_idx) = index.free_fns.get(&name) {
             let params = index
                 .type_params_by_idx
@@ -175,12 +139,9 @@ pub fn compute_closure_with_substs(
             }
         }
 
-        // Sibling method name -> owning type(s).
         if let Some(owners) = index.method_owners.get(&name) {
             for owner in owners {
-                // Method-only references propagate the *caller's* subst —
-                // the method site itself has no type-args we can pin to a
-                // type's params.
+                // Method sites have no type args, so propagate the caller's subst.
                 worklist.push((owner.clone(), Vec::new(), caller.clone()));
             }
         }
@@ -189,8 +150,6 @@ pub fn compute_closure_with_substs(
     ClosureResult { chosen, conflicts }
 }
 
-/// Record a `(idx, subst)` pair, detecting conflicts with previously-recorded
-/// substs for the same idx.
 pub fn record_subst(
     idx: usize,
     name: &str,
@@ -214,23 +173,11 @@ pub fn record_subst(
     }
 }
 
-/// Given an `impl<V> Stack<V>` block and the type-level subst `{V->u64}`
-/// inferred from the type def, compute the impl's subst. Walks the impl's
-/// Self type, matches its type-args positionally against the type def's
-/// params, and substitutes back. Conservative: if the Self type is anything
-/// other than a single-segment path, returns the type's subst unchanged.
+/// Matches impl Self type-args positionally; falls back to name-based pass-through.
 pub fn derive_impl_subst(impl_params: &[Ident], impl_item: &Item, type_subst: &Subst) -> Subst {
     let Item::Impl(im) = impl_item else {
         return type_subst.clone();
     };
-    // For inherent impls, the impl's type-params are conventionally listed
-    // in the same order as the type's. Just propagate the subst's keys
-    // re-mapped to the impl's own param names if they differ — but since
-    // verus_syn impls usually re-use the same names (`impl<V> Stack<V>`),
-    // this almost always reduces to subst pass-through.
-    // The robust thing: read the impl's Self type-args; for each `Type::Path`
-    // arg whose name matches an impl_param, bind that impl_param to the
-    // corresponding key from type_subst.
     if let Type::Path(tp) = im.self_ty.as_ref() {
         if tp.qself.is_none() && tp.path.segments.len() == 1 {
             let seg = &tp.path.segments[0];
@@ -242,8 +189,6 @@ pub fn derive_impl_subst(impl_params: &[Ident], impl_item: &Item, type_subst: &S
                     k.sort();
                     k
                 };
-                // Best-effort: assume Self's type-args are referenced in the
-                // declaration order of the type's params.
                 let mut concrete_for_pos: Vec<Option<Type>> = Vec::new();
                 for arg in &args {
                     match arg {
@@ -252,7 +197,6 @@ pub fn derive_impl_subst(impl_params: &[Ident], impl_item: &Item, type_subst: &S
                                 && p.path.segments.len() == 1
                                 && matches!(p.path.segments[0].arguments, PathArguments::None) =>
                         {
-                            // Fetch type_subst entry by ident name.
                             let n = p.path.segments[0].ident.to_string();
                             concrete_for_pos.push(type_subst.map.get(&n).cloned());
                         }
@@ -272,8 +216,6 @@ pub fn derive_impl_subst(impl_params: &[Ident], impl_item: &Item, type_subst: &S
             }
         }
     }
-    // Fallback: for impls whose params share names with the type, the type's
-    // subst applies as-is.
     let mut map = HashMap::new();
     for p in impl_params {
         if let Some(t) = type_subst.map.get(&p.to_string()) {
@@ -286,10 +228,7 @@ pub fn derive_impl_subst(impl_params: &[Ident], impl_item: &Item, type_subst: &S
     }
 }
 
-/// Given a set of referenced identifiers, compute the transitive closure of
-/// sibling item indices to pull into the engine block: type defs, their
-/// inherent impls, and free spec fns, recursing into spec-fn bodies and
-/// type fields.
+/// Transitive closure of sibling items (types, inherent impls, spec fns) reached from the seeds.
 pub fn compute_closure(
     seed_idents: HashSet<String>,
     externally_provided: &HashSet<String>,
@@ -306,33 +245,21 @@ pub fn compute_closure(
             continue;
         }
 
-        // Resource-native names are handled by the harness emitter's
-        // linear-resource path, never by sibling folding (see
-        // `is_resource_native_ident`).
+        // Resource-native names go through the linear-resource path, never folded.
         if is_resource_native_ident(&name) {
             continue;
         }
-        // Routed spec carriers: definitions never fold (see
-        // `is_routed_spec_carrier`).
         if is_routed_spec_carrier(&name) {
             continue;
         }
 
-        // Option 1: an `external_vcheck_provide!` stub takes precedence over a
-        // sibling definition. If the user supplied a trusted exec twin for
-        // `name`, do NOT fold the sibling spec fn (and do NOT recurse into its
-        // body). This lets a `#[vcheck]` reach a spec fn whose body depends 
-        // on a cross-module spec fn (which the sibling closure cannot pull), 
-        // by short-circuiting at `name` with the stub. Type defs / methods of
-        // the same name are unaffected (a provide names a free fn).
+        // A provide stub short-circuits so a spec fn depending on cross-module fns can still be reached.
         if externally_provided.contains(&name) {
             continue;
         }
 
-        // A referenced type: pull its def + all inherent impls.
         if let Some(&def_idx) = index.type_defs.get(&name) {
             if chosen.insert(def_idx) {
-                // recurse into field types
                 let mut refs = HashSet::new();
                 collect_type_field_idents(&items[def_idx], &mut refs);
                 worklist.extend(refs);
@@ -349,7 +276,6 @@ pub fn compute_closure(
             }
         }
 
-        // A referenced free spec fn: pull it + recurse into its body.
         if let Some(&fn_idx) = index.free_fns.get(&name) {
             if chosen.insert(fn_idx) {
                 let mut refs = HashSet::new();
@@ -358,8 +284,6 @@ pub fn compute_closure(
             }
         }
 
-        // A referenced spec method name: pull the owning type(s) so the impl
-        // (and thus the method) is included.
         if let Some(owners) = index.method_owners.get(&name) {
             for owner in owners {
                 if !seen_idents.contains(owner) {

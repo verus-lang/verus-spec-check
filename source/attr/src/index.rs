@@ -1,22 +1,12 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
-// Sibling index
-// ---------------------------------------------------------------------------
-
 /// Index over the block's sibling items so the closure can resolve names.
 pub struct SiblingIndex {
-    /// type name -> index of its struct/enum definition in `items`
     pub type_defs: HashMap<String, usize>,
-    /// type name -> indices of its inherent impl blocks
     pub type_impls: HashMap<String, Vec<usize>>,
-    /// free spec/fn name -> index
     pub free_fns: HashMap<String, usize>,
-    /// spec method name -> set of owning type names (so a `.m()` call can pull
-    /// in the owning type's impl)
+    /// Spec method name -> owning types, so a `.m()` call pulls in the owner's impl.
     pub method_owners: HashMap<String, HashSet<String>>,
-    /// item index -> ordered list of its type-param names (e.g. `["V"]`).
-    /// Empty for items without generics.
     pub type_params_by_idx: HashMap<usize, Vec<Ident>>,
 }
 

@@ -1,19 +1,8 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
-// Bolero backend: TypeGenerator + VcheckGen emission for user types.
-//
-// Only emitted when a `#[vcheck(backend = "bolero")]` target exists in the same
-// block (the impls reference feature-gated `::verus_spec_check::{VcheckGen,
-// bolero_generator}` paths that don't exist unless the umbrella's `bolero`
-// feature is on). The `TypeGenerator` impl generates each field through its
-// edge-biased `VcheckGen` generator (parity with the proptest field strategies);
-// the `VcheckGen` impl is a thin `produce::<Self>()` over that `TypeGenerator`.
-// ---------------------------------------------------------------------------
+// Only emitted with a bolero target, since the referenced paths need the umbrella's `bolero` feature.
 
-/// Expression that pulls one field value of type `ty` from `driver`, using the
-/// field type's edge-biased `VcheckGen` generator. UFCS-qualified so no trait
-/// import is needed in the generated `generate` body.
+/// UFCS-qualified so the generated `generate` body needs no trait import.
 pub fn bolero_field_generate_expr(
     ty: &Type,
     user_types: &HashSet<String>,
@@ -27,7 +16,6 @@ pub fn bolero_field_generate_expr(
     })
 }
 
-/// Emit `TypeGenerator` + `VcheckGen` for a user struct (bolero backend).
 pub fn emit_struct_bolero_impls(
     item_struct: &ItemStruct,
     user_types: &HashSet<String>,
@@ -72,9 +60,6 @@ pub fn emit_struct_bolero_impls(
     })
 }
 
-/// Emit `TypeGenerator` + `VcheckGen` for a user enum (bolero backend). A uniform
-/// tag picks the variant; each variant's fields use their edge-biased
-/// `VcheckGen` generators.
 pub fn emit_enum_bolero_impls(
     item_enum: &ItemEnum,
     user_types: &HashSet<String>,
@@ -146,8 +131,6 @@ pub fn emit_enum_bolero_impls(
     })
 }
 
-/// Build the expression converting a field of type `ty` (accessed via `expr`,
-/// which yields the user-side value) into its `Exec*` form.
 pub fn elem_to_exec_expr(
     ty: &Type,
     expr: TokenStream2,
@@ -160,13 +143,11 @@ pub fn elem_to_exec_expr(
             quote! { ::std::clone::Clone::clone(&#expr) }
         }
         Ok(FieldKind::Elem(ParamElem::UserType(name))) => {
-            // Fully-qualified trait call: resolves across files and triggers
-            // the ToExecModel `on_unimplemented` diagnostic if unprovided.
+            // Fully qualified so it resolves across files and triggers the `on_unimplemented` diagnostic.
             quote! {
                 <#name as ::verus_spec_check::ToExecModel>::to_exec_model(&#expr)
             }
         }
-        // Total fallback: keep as-is.
         Err(_) => quote! { #expr },
     }
 }
@@ -213,8 +194,7 @@ fn emit_debug_fields(label: &str, fields: &Fields, access: &[TokenStream2]) -> T
 }
 
 pub fn emit_debug_impl_struct(name: &Ident, fields: &Fields) -> TokenStream2 {
-    // We can't `#[derive(Debug)]` on the Verus-side type (Verus's derive
-    // handling rejects it).
+    // Verus rejects `#[derive(Debug)]` on the Verus-side type.
     let access: Vec<TokenStream2> = match fields {
         Fields::Named(named) => named
             .named
@@ -323,16 +303,10 @@ pub fn emit_clone_impl_enum(name: &Ident, item_enum: &ItemEnum) -> TokenStream2 
 
 #[cfg(test)]
 mod bolero_emit_tests {
-    //! Unit tests for the bolero backend emission. These
-    //! exercise the pure token-producing functions directly so we don't need
-    //! the full verus toolchain.
-
     use super::*;
     use crate::vcheck_attr::VcheckBackend;
     use std::collections::HashSet;
 
-    /// Collapse a token stream to whitespace-normalized text for substring
-    /// assertions (quote! already single-spaces, but this is robust).
     fn norm(ts: &TokenStream2) -> String {
         ts.to_string()
             .split_whitespace()
@@ -343,8 +317,6 @@ mod bolero_emit_tests {
     fn no_user_types() -> HashSet<String> {
         HashSet::new()
     }
-
-    // ---- struct generator emission -----------------------------------------
 
     #[test]
     fn struct_named_emits_typegenerator_and_vcheckgen() {
@@ -357,12 +329,10 @@ mod bolero_emit_tests {
             "{out}"
         );
         assert!(out.contains(":: verus_spec_check :: VcheckGen for Point"), "{out}");
-        // VcheckGen delegates to produce::<Point>().
         assert!(
             out.contains(":: verus_spec_check :: bolero_generator :: produce :: < Point > ()"),
             "{out}"
         );
-        // Each field is generated through its edge-biased VcheckGen generator.
         assert!(
             out.contains("< u32 as :: verus_spec_check :: VcheckGen > :: vcheck_gen"),
             "{out}"
@@ -371,7 +341,6 @@ mod bolero_emit_tests {
             out.contains("< i64 as :: verus_spec_check :: VcheckGen > :: vcheck_gen"),
             "{out}"
         );
-        // Named-field construction.
         assert!(out.contains("Point { x :"), "{out}");
     }
 
@@ -397,14 +366,11 @@ mod bolero_emit_tests {
         let out = norm(&emit_struct_bolero_impls(&s, &no_user_types()).unwrap());
         assert!(out.contains("TypeGenerator for Marker"), "{out}");
         assert!(out.contains("VcheckGen for Marker"), "{out}");
-        // Unit ctor: `Some(Marker)` — no field generation.
         assert!(
             out.contains("Some (Marker)") || out.contains("Some ( Marker )"),
             "{out}"
         );
     }
-
-    // ---- enum generator emission ----------------------------------
 
     #[test]
     fn enum_emits_tag_selector_and_catchall() {
@@ -414,14 +380,11 @@ mod bolero_emit_tests {
         let out = norm(&emit_enum_bolero_impls(&e, &no_user_types()).unwrap());
         assert!(out.contains("TypeGenerator for Choice"), "{out}");
         assert!(out.contains("VcheckGen for Choice"), "{out}");
-        // Uniform tag over 3 variants.
         assert!(out.contains("% 3u32"), "{out}");
-        // Uniform tag draws via produce::<u32>() (not edge-biased).
         assert!(
             out.contains(":: verus_spec_check :: bolero_generator :: produce :: < u32 > ()"),
             "{out}"
         );
-        // Variant field generation uses VcheckGen.
         assert!(
             out.contains("< u32 as :: verus_spec_check :: VcheckGen > :: vcheck_gen"),
             "{out}"
@@ -430,9 +393,7 @@ mod bolero_emit_tests {
             out.contains("< i32 as :: verus_spec_check :: VcheckGen > :: vcheck_gen"),
             "{out}"
         );
-        // Exhaustive match: last variant is the catch-all arm.
         assert!(out.contains("_ =>"), "{out}");
-        // First variant maps to literal index 0.
         assert!(out.contains("0u32 =>"), "{out}");
     }
 
@@ -450,12 +411,9 @@ mod bolero_emit_tests {
             enum One { Only(u8) }
         };
         let out = norm(&emit_enum_bolero_impls(&e, &no_user_types()).unwrap());
-        // n == 1: the sole variant is the catch-all; no `0u32 =>` arm.
         assert!(out.contains("_ =>"), "{out}");
         assert!(out.contains("% 1u32"), "{out}");
     }
-
-    // ---- User-type fields inside a struct ----------------------------------
 
     #[test]
     fn struct_with_user_type_field_uses_vcheckgen_of_that_type() {
@@ -465,19 +423,15 @@ mod bolero_emit_tests {
             struct Outer { inner: Inner, n: u8 }
         };
         let out = norm(&emit_struct_bolero_impls(&s, &uts).unwrap());
-        // The user-type field is generated via <Inner as VcheckGen>::vcheck_gen().
         assert!(
             out.contains("< Inner as :: verus_spec_check :: VcheckGen > :: vcheck_gen"),
             "{out}"
         );
     }
 
-    // ---- element_gen_for_shape ---------------------------------------------
-
     #[test]
     fn element_gen_some_for_collections_none_for_scalars() {
         let u8_ty: Type = verus_syn::parse_quote! { u8 };
-        // Vec<u8> / &[u8] / [u8; N] yield an element generator.
         for shape in [
             ParamShape::OwnedVec(ParamElem::Primitive(u8_ty.clone())),
             ParamShape::Slice(ParamElem::Primitive(u8_ty.clone())),
@@ -486,7 +440,6 @@ mod bolero_emit_tests {
             assert_eq!(norm(&elem_ty), "u8");
             assert!(norm(&gen).contains("< u8 as :: verus_spec_check :: VcheckGen > :: vcheck_gen"));
         }
-        // A bare primitive is not a len()-sized collection.
         assert!(element_gen_for_shape(&ParamShape::Primitive(u8_ty)).is_none());
     }
 
@@ -501,40 +454,21 @@ mod bolero_emit_tests {
         assert!(norm(&gen).contains("< Widget as :: verus_spec_check :: VcheckGen > :: vcheck_gen"));
     }
 
-    // ---- backend threading through ContractTarget -----------------
-
     #[test]
-    fn contract_target_reports_selected_backend() {
-        let bolero = ContractTarget::FreeFn {
-            item_fn: verus_syn::parse_quote! { fn foo() {} },
-            miri_skip: false,
-            backend: VcheckBackend::Bolero,
-            bolero_mode: Some(crate::vcheck_attr::VcheckBoleroMode::Fuzz),
-            skip_regular_harness: false,
-        };
-        assert_eq!(bolero.backend(), VcheckBackend::Bolero);
-        assert_eq!(
-            bolero.bolero_mode(),
-            Some(crate::vcheck_attr::VcheckBoleroMode::Fuzz)
-        );
+    fn target_config_reads_selected_backend() {
+        let fuzz: ItemFn = verus_syn::parse_quote! { #[vcheck(mode = "fuzz", miri = "skip")] fn foo() {} };
+        let config = TargetConfig::from_attrs(&fuzz.attrs);
+        assert_eq!(config.backend, VcheckBackend::Bolero);
+        assert_eq!(config.bolero_mode, Some(crate::vcheck_attr::VcheckBoleroMode::Fuzz));
+        assert!(config.miri_skip);
 
-        let proptest = ContractTarget::FreeFn {
-            item_fn: verus_syn::parse_quote! { fn bar() {} },
-            miri_skip: false,
-            backend: VcheckBackend::Proptest,
-            bolero_mode: None,
-            skip_regular_harness: false,
-        };
-        assert_eq!(proptest.backend(), VcheckBackend::Proptest);
-        assert_eq!(proptest.bolero_mode(), None);
+        let plain: ItemFn = verus_syn::parse_quote! { #[vcheck] fn bar() {} };
+        let config = TargetConfig::from_attrs(&plain.attrs);
+        assert_eq!(config.backend, VcheckBackend::Proptest);
+        assert_eq!(config.bolero_mode, None);
+        assert!(!config.miri_skip);
     }
 
-    // ---- &mut Vec<T, A> (allocator-generic) end-to-end expand --------------
-
-    /// The monomorphized wrapper for an allocator-generic `&mut Vec<T, A>`
-    /// spec (as produced by `vcheck_provide_preprocess`) should expand into a
-    /// real harness. This mirrors vstd's `Vec::swap_remove` after
-    /// monomorphization to `Vec<u32, core::alloc::Global>`.
     #[test]
     fn expand_mut_vec_allocator_generic_produces_harness() {
         let input: TokenStream2 = quote! {
@@ -562,10 +496,6 @@ mod bolero_emit_tests {
         );
     }
 
-    // ---- VecDeque param-shape support --------------------------------------
-
-    /// `VecDeque<u32>` classifies as `OwnedVecDeque`, and `&mut VecDeque<u32>`
-    /// as `MutRef(OwnedVecDeque)`.
     #[test]
     fn vecdeque_param_classification() {
         let uts = no_user_types();
@@ -588,13 +518,7 @@ mod bolero_emit_tests {
         }
     }
 
-    // ---- BTreeMap / BTreeSet param-shape support ---------------------------
-
-    /// `BTreeMap<u32,u32>` classifies as `OwnedBTreeMap` and `BTreeSet<u32>`
-    /// as `OwnedBTreeSet`; the `&mut` forms wrap them in `MutRef`. These share
-    /// the `Map`/`Set` routing with their Hash counterparts (verified by the
-    /// example harnesses), but must classify to their own shapes so the
-    /// harness type is a real `BTreeMap`/`BTreeSet`.
+    /// BTree types need their own shapes so the harness type is a real `BTreeMap`/`BTreeSet`.
     #[test]
     fn btree_param_classification() {
         let uts = no_user_types();
@@ -632,9 +556,7 @@ mod bolero_emit_tests {
         }
     }
 
-    /// A `&mut VecDeque<u32>` `push_back` wrapper expands into a harness that
-    /// samples a `VecDeque<u32>` and materializes its view via the
-    /// `__vcheck_vecdeque_slice` helper (VecDeque has no `as_slice`).
+    /// VecDeque has no `as_slice`, so its view goes through `__vcheck_vecdeque_slice`.
     #[test]
     fn expand_mut_vecdeque_push_back_produces_harness() {
         let input: TokenStream2 = quote! {
@@ -662,8 +584,6 @@ mod bolero_emit_tests {
         );
     }
 
-    /// The `push_front` front-insertion form `seq![value] + old@` lowers to a
-    /// `__vcheck_seq_concat` call (the widened AsRef-based concat helper).
     #[test]
     fn expand_vecdeque_push_front_lowers_front_insertion() {
         let input: TokenStream2 = quote! {
@@ -687,13 +607,9 @@ mod bolero_emit_tests {
         );
     }
 
-    /// Int-index lowering: a lifted `SpecInt` subscript (a
-    /// `::verus_spec_check::__vcheck_int::*` call) must route through
-    /// `__vcheck_int::to_usize` (an `as usize` cast on `BigInt` is invalid),
-    /// while a plain primitive subscript keeps the cheap `as usize` cast.
+    /// `SpecInt` subscripts need `to_usize` since `as usize` on `BigInt` is invalid.
     #[test]
     fn lower_index_operand_routes_specint_through_to_usize() {
-        // Lifted spec-int arithmetic (as produced for `old@.len() - 1`).
         let specint: Expr = verus_syn::parse_quote! {
             ::verus_spec_check::__vcheck_int::sub(a.len(), 1)
         };
@@ -708,7 +624,6 @@ mod bolero_emit_tests {
             "SpecInt subscript must not use `as usize`, got: {lowered}"
         );
 
-        // A plain primitive index keeps the fast `as usize` cast.
         let prim: Expr = verus_syn::parse_quote! { i };
         assert!(!expr_is_spec_int_call(&prim));
         let lowered_prim = norm(&lower_index_operand(&prim));
@@ -718,9 +633,6 @@ mod bolero_emit_tests {
         );
     }
 
-    /// Map/Set disambiguation: a `&mut HashMap` `insert` wrapper lowers the
-    /// view's `insert` to `exec_insert` (the functional Map companion), NOT
-    /// the `Seq` `__vcheck_seq_insert` helper.
     #[test]
     fn expand_hashmap_insert_routes_to_exec_insert() {
         let input: TokenStream2 = quote! {
@@ -749,11 +661,7 @@ mod bolero_emit_tests {
         );
     }
 
-    /// `mode = "fuzz"` and `mode = "kani"` both emit the identical bolero
-    /// `check!` harness (bolero selects its engine by a compile-time cfg, not
-    /// by codegen). The engine sees the post-preprocess doc sentinels, so we
-    /// supply them directly: `backend = bolero` (drives the bolero arm) plus
-    /// the `bolero::mode` tag.
+    /// Bolero picks its engine by cfg, so fuzz and kani modes share one `check!` harness.
     fn expand_text_with_sentinels(mode_sentinel: &str) -> String {
         let mode_doc = format!("verus_spec_check::bolero::mode = {mode_sentinel}");
         let input: TokenStream2 = quote! {
@@ -782,8 +690,6 @@ mod bolero_emit_tests {
             !text.contains("proptest !"),
             "should not emit a proptest! block: {text}"
         );
-        // fuzz mode: no kani proof attribute (the fuzz engines discover the
-        // plain `#[test]` harness directly).
         assert!(
             !text.contains("kani :: proof"),
             "fuzz harness must not carry a kani::proof attr: {text}"
@@ -792,9 +698,7 @@ mod bolero_emit_tests {
 
     #[test]
     fn expand_mode_kani_emits_bolero_harness_with_proof_attr() {
-        // kani mode emits the same bolero harness as fuzz, plus a
-        // `#[cfg_attr(kani, kani::proof)]` so `cargo kani` discovers it (kani
-        // 0.67 does not auto-treat `#[test]` fns as harnesses).
+        // kani 0.67 does not treat `#[test]` fns as harnesses, hence `kani::proof`.
         let text = expand_text_with_sentinels("kani");
         assert!(
             text.contains("bolero :: check"),
@@ -810,13 +714,7 @@ mod bolero_emit_tests {
         );
     }
 
-    /// A bolero harness with a `requires` clause carries the full
-    /// requires-support machinery:
-    ///   - `kani::assume` under `cfg(kani)` (native assumption — the model
-    ///     checker constrains the input instead of discarding the path);
-    ///   - skip + `__VCHECK_SKIPPED` counter under `cfg(not(kani))`;
-    ///   - the post-run vacuity check that fails the test when every
-    ///     sampled input was rejected.
+    /// Requires use `kani::assume` under kani, else skip and count, with a vacuity check.
     #[test]
     fn expand_bolero_requires_emits_assume_and_vacuity_check() {
         let text = expand_text_with_sentinels("fuzz");
@@ -834,9 +732,6 @@ mod bolero_emit_tests {
         );
     }
 
-    /// A bolero harness with NO `requires` (and no `real` guard) has no skip
-    /// path, so none of the vacuity machinery is emitted — the harness shape
-    /// is unchanged from before the requires-support work.
     #[test]
     fn expand_bolero_no_requires_omits_vacuity_machinery() {
         let input: TokenStream2 = quote! {
@@ -864,9 +759,7 @@ mod bolero_emit_tests {
         );
     }
 
-    /// The unspecified-`real` guard keeps skip semantics on all engines (no
-    /// `assume` form exists for the thread-local defined-flag machinery), but
-    /// still participates in the vacuity accounting.
+    /// The `real` guard always skips (no `assume` form for the defined flag) but counts toward vacuity.
     #[test]
     fn expand_bolero_real_requires_counts_skips_without_assume() {
         let input: TokenStream2 = quote! {
@@ -891,42 +784,6 @@ mod bolero_emit_tests {
         );
     }
 
-    /// Fix coverage: `&&&` conjunction chains nested inside match arms
-    /// lower to parenthesized `&&` chains (previously left as `&&&` tokens,
-    /// which have no Rust form).
-    // #[test]
-    // fn expand_big_and_inside_match_lowers_to_and() {
-    // let input: TokenStream2 = quote! {
-    // #[verifier::external_body]
-    // #[doc = "verus_spec_check::backend = bolero"]
-    // pub exec fn __vcheck_assume_popish(v: &mut Vec<u32>) -> (value: Option<u32>)
-    // ensures
-    // match value {
-    // Some(x) => {
-    // &&& old(v)@.len() > 0
-    // &&& x == old(v)@[old(v)@.len() - 1]
-    // },
-    // None => {
-    // &&& old(v)@.len() == 0
-    // &&& final(v)@ == old(v)@
-    // },
-    // },
-    // {
-    // v.pop()
-    // }
-    // };
-    // let out = expand(input.into(), false);
-    // let text: String = Into::<TokenStream2>::into(out).to_string();
-    // assert!(text.contains("fn vcheck_"), "expected a harness: {text}");
-    // assert!(
-    // !text.contains("&&&"),
-    // "BigAnd chains must lower to `&&`: {text}"
-    // );
-    // }
-
-    /// Fix coverage: `ret@ == Map::empty()` on a map-returning fn lowers the
-    /// constructor operand to `&Default::default()` (borrowed +
-    /// carrier-agnostic) instead of an owned `HashMap::new()`.
     #[test]
     fn expand_map_empty_comparison_borrows_default() {
         let input: TokenStream2 = quote! {
@@ -947,8 +804,6 @@ mod bolero_emit_tests {
         );
     }
 
-    /// Fix coverage: `Option<Ordering>` classifies as a supported return
-    /// shape (the `partial_cmp` shape) and produces a harness.
     #[test]
     fn expand_option_ordering_return_produces_harness() {
         let input: TokenStream2 = quote! {
@@ -975,10 +830,6 @@ mod bolero_emit_tests {
         );
     }
 
-    /// Fix coverage: a turbofish call to an `external_vcheck_provide!`d spec
-    /// fn (`obeys::<u32>()` — the guard-predicate shape on monomorphized
-    /// container specs) renames to the monomorphic exec companion with the
-    /// turbofish stripped.
     #[test]
     fn expand_turbofish_stub_call_strips_generics() {
         let input: TokenStream2 = quote! {
@@ -1011,7 +862,6 @@ mod bolero_emit_tests {
 
     #[test]
     fn expand_mode_proptest_emits_proptest_harness() {
-        // No bolero sentinel ⇒ default proptest backend ⇒ proptest! block.
         let input: TokenStream2 = quote! {
             #[verifier::external_body]
             pub exec fn __vcheck_assume_double_pt(x: u32) -> (r: u32)
@@ -1033,10 +883,7 @@ mod bolero_emit_tests {
         );
     }
 
-    /// A contract that reasons in `real` (here `(x as real)/2` as an exact
-    /// rational) lowers to `__vcheck_real::*` and wraps its clauses with the
-    /// `reset_defined()` / `is_defined()` skip guard (so an unspecified case —
-    /// ÷0 or a non-finite float->real — is skipped, not asserted).
+    /// Unspecified `real` cases (division by zero, non-finite floats) must be skipped, not asserted.
     #[test]
     fn expand_real_contract_emits_vcheck_real_and_skip_guard() {
         let input: TokenStream2 = quote! {
@@ -1063,8 +910,6 @@ mod bolero_emit_tests {
         );
     }
 
-    /// The bolero `Regular` arm also carries the real skip-guard (the earlier
-    /// test exercised the proptest arm via the default backend).
     #[test]
     fn expand_real_contract_bolero_arm_has_skip_guard() {
         let input: TokenStream2 = quote! {
@@ -1089,9 +934,6 @@ mod bolero_emit_tests {
         );
     }
 
-    /// The skip-guard also wraps a `requires` clause that references `real`
-    /// (a distinct emission branch from `ensures`): the `__vcheck_req` temp +
-    /// `is_defined()`-gated `prop_assume!` must appear.
     #[test]
     fn expand_real_requires_clause_is_guarded() {
         let input: TokenStream2 = quote! {
@@ -1123,8 +965,7 @@ mod bolero_emit_tests {
         );
     }
 
-    /// Regression: a non-real contract must NOT emit the real skip-guard (so
-    /// existing harnesses are byte-for-byte unchanged by real support).
+    /// Non-real contracts must stay byte-for-byte unchanged by real support.
     #[test]
     fn expand_non_real_contract_has_no_skip_guard() {
         let input: TokenStream2 = quote! {
@@ -1148,8 +989,6 @@ mod bolero_emit_tests {
         );
     }
 
-    /// Regression: a `&mut Vec` `insert` still lowers to the `Seq`
-    /// `__vcheck_seq_insert` helper (the disambiguation must not steal it).
     #[test]
     fn expand_vec_insert_still_routes_to_seq_helper() {
         let input: TokenStream2 = quote! {

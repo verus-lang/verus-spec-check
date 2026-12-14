@@ -1,10 +1,6 @@
 use super::*;
-// Reference collection (for closure analysis)
 
-/// Collect every single-segment identifier referenced anywhere in an
-/// expression, incl spec-fn calls `f(..)`, method calls `.m(..)`, type-ish path
-/// segments, struct literals, etc. Over-collection is fine: we only keep the
-/// ones that resolve to a sibling type/spec fn.
+/// Over-collects single-segment idents; only those resolving to siblings matter.
 pub fn collect_idents_in_expr(expr: &Expr, out: &mut HashSet<String>) {
     struct C<'a> {
         out: &'a mut HashSet<String>,
@@ -25,9 +21,7 @@ pub fn collect_idents_in_expr(expr: &Expr, out: &mut HashSet<String>) {
     c.visit_expr(expr);
 }
 
-/// Like `collect_idents_in_expr` but also captures type arguments at each
-/// use site. Returns a list of `(name, type_args)` pairs so the generics-
-/// aware closure pass can propagate substitutions through the call graph.
+/// Like `collect_idents_in_expr` but keeps type args per use site.
 pub fn collect_typed_refs_in_expr(expr: &Expr, out: &mut Vec<(String, Vec<Type>)>) {
     struct C<'a> {
         out: &'a mut Vec<(String, Vec<Type>)>,
@@ -76,8 +70,6 @@ pub fn path_seg_type_args(args: &PathArguments) -> Vec<Type> {
     }
 }
 
-/// Collect identifiers referenced in a type (for transitive type closure):
-/// the type name itself and any generic argument type names.
 pub fn collect_idents_in_type(ty: &Type, out: &mut HashSet<String>) {
     struct C<'a> {
         out: &'a mut HashSet<String>,
@@ -101,16 +93,13 @@ pub fn collect_idents_in_type(ty: &Type, out: &mut HashSet<String>) {
     c.visit_type(ty);
 }
 
-/// Like `collect_idents_in_type` but captures `(name, type_args)` at each
-/// type reference. Used by the generics-aware closure pass to propagate
-/// substitutions through field types and signatures.
+/// Like `collect_idents_in_type` but keeps type args per reference.
 pub fn collect_typed_refs_in_type(ty: &Type, out: &mut Vec<(String, Vec<Type>)>) {
     struct C<'a> {
         out: &'a mut Vec<(String, Vec<Type>)>,
     }
     impl<'ast, 'a> Visit<'ast> for C<'a> {
         fn visit_type_path(&mut self, tp: &'ast verus_syn::TypePath) {
-            // Only single-segment paths are siblings we can resolve.
             if tp.qself.is_none() && tp.path.leading_colon.is_none() && tp.path.segments.len() == 1
             {
                 let seg = &tp.path.segments[0];
@@ -128,7 +117,6 @@ pub fn collect_typed_refs_in_type(ty: &Type, out: &mut Vec<(String, Vec<Type>)>)
     c.visit_type(ty);
 }
 
-/// Collect identifiers referenced by a struct/enum's field types.
 pub fn collect_type_field_idents(item: &Item, out: &mut HashSet<String>) {
     match item {
         Item::Struct(s) => {
@@ -165,8 +153,6 @@ pub fn collect_type_field_typed_refs(item: &Item, out: &mut Vec<(String, Vec<Typ
     }
 }
 
-/// Collect identifiers referenced by the spec fns of an inherent impl block
-/// (bodies + signature types).
 pub fn collect_impl_spec_idents(item: &Item, out: &mut HashSet<String>) {
     if let Item::Impl(im) = item {
         for ii in &im.items {
@@ -193,7 +179,6 @@ pub fn collect_impl_spec_typed_refs(item: &Item, out: &mut Vec<(String, Vec<Type
     }
 }
 
-/// Collect identifiers referenced by a free fn (body if spec + signature).
 pub fn collect_fn_spec_idents(item: &Item, out: &mut HashSet<String>) {
     if let Item::Fn(f) = item {
         collect_sig_idents(&f.sig, out);
@@ -268,7 +253,6 @@ pub fn collect_block_typed_refs(block: &verus_syn::Block, out: &mut Vec<(String,
     c.visit_block(block);
 }
 
-/// Seed identifiers from a `#[vcheck]` exec fn's contract (requires/ensures).
 pub fn collect_contract_idents(sig: &verus_syn::Signature, out: &mut HashSet<String>) {
     if let Some(req) = &sig.spec.requires {
         for e in req.exprs.exprs.iter() {
@@ -280,7 +264,6 @@ pub fn collect_contract_idents(sig: &verus_syn::Signature, out: &mut HashSet<Str
             collect_idents_in_expr(e, out);
         }
     }
-    // Also the signature's own parameter/return types (e.g. `&User`).
     collect_sig_idents(sig, out);
 }
 
@@ -298,20 +281,8 @@ pub fn collect_contract_typed_refs(sig: &verus_syn::Signature, out: &mut Vec<(St
     collect_sig_typed_refs(sig, out);
 }
 
-// Step 1: tier-aware diagnostic for unresolved external spec fns
-
-/// Collect names of *free function calls* `f(..)` appearing in a `#[vcheck]`
-/// contract. These are the only references whose resolution this pass is
-/// responsible for: a free spec-fn call lowers to `exec_f(..)` in the harness,
-/// so if `f` is defined in another file/crate it has no in-block companion and
-/// nothing resolves it across files (unlike method calls on user types, which
-/// resolve through the `ToExecModel`/`VcheckSpecCompanion` traits at test time).
-///
-/// We deliberately ignore method calls (`x.m(..)`) — they go through traits —
-/// and constructor-shaped calls (`Some(..)`, `Ok(..)`, `Permission::Read`),
-/// which are paths into known types, not spec fns. The lowercase-initial
-/// heuristic on a single-segment path name distinguishes a spec fn `is_small`
-/// from an enum/tuple-struct constructor `Some`/`Pair`.
+/// Free calls `f(..)` in a contract: these lower to `exec_f` and have no cross-file resolution, unlike trait-resolved method calls.
+/// A lowercase initial separates spec fns from constructors like `Some`.
 pub fn collect_free_call_names(sig: &verus_syn::Signature, out: &mut HashSet<String>) {
     struct C<'a> {
         out: &'a mut HashSet<String>,
@@ -324,11 +295,7 @@ pub fn collect_free_call_names(sig: &verus_syn::Signature, out: &mut HashSet<Str
             {
                 if path.leading_colon.is_none() && path.segments.len() == 1 {
                     let seg = &path.segments[0];
-                    // Accept both bare calls (`f(x)`) and turbofish calls
-                    // (`obeys_cmp::<u32>()` — the guard-predicate shape on
-                    // monomorphized container specs). The contract rewriter
-                    // strips the turbofish when renaming to the (always
-                    // monomorphic) exec companion.
+                    // Turbofish is allowed; the rewriter strips it for the monomorphic exec companion.
                     if matches!(
                         seg.arguments,
                         PathArguments::None | PathArguments::AngleBracketed(_)
@@ -356,8 +323,6 @@ pub fn collect_free_call_names(sig: &verus_syn::Signature, out: &mut HashSet<Str
     }
 }
 
-/// Walk a `use` tree and record, for every leaf identifier, the dotted path
-/// that leads to it.
 pub fn record_use_tree(tree: &UseTree, prefix: &str, out: &mut HashMap<String, String>) {
     match tree {
         UseTree::Path(p) => {
@@ -382,12 +347,10 @@ pub fn record_use_tree(tree: &UseTree, prefix: &str, out: &mut HashMap<String, S
             } else {
                 format!("{}::{}", prefix, r.ident)
             };
-            // The contract refers to the renamed name; the definition lives at
-            // the original path.
+            // The contract uses the renamed name; the definition lives at the original path.
             out.insert(r.rename.to_string(), full);
         }
         UseTree::Glob(_) => {
-            // `use a::b::*;`
             if !prefix.is_empty() {
                 out.insert(format!("{}::*", prefix), format!("{}::*", prefix));
             }
@@ -400,7 +363,6 @@ pub fn record_use_tree(tree: &UseTree, prefix: &str, out: &mut HashMap<String, S
     }
 }
 
-/// Build the name->path index from all sibling `use` items in the block.
 pub fn build_use_index(items: &[Item]) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for item in items {
@@ -411,60 +373,37 @@ pub fn build_use_index(items: &[Item]) -> HashMap<String, String> {
     out
 }
 
-/// Type / projection names the harness emitter handles NATIVELY through the
-/// linear-resource path: `Tracked<&PointsTo<V>>` params
-/// become sampled memory models + guard materialization, and their view
-/// projections (`is_init` / `is_uninit` / `value` / `pptr`) are rewritten or
-/// discharged by the clause pre-pass. 
+/// Names the harness handles natively via the linear-resource path (PointsTo models, view projections).
 pub fn is_resource_native_ident(name: &str) -> bool {
     matches!(
         name,
-        // Permission / handle types.
         "PPtr" | "PointsTo" | "MemContents" | "Tracked"
-        // View projections consumed by the clause pre-pass. 
         | "is_init" | "is_uninit" | "value" | "ptr" | "pptr" | "addr"
     )
 }
 
-/// Spec-carrier types the exec_spec rewriter routes to runtime exec models
-/// (`ExecMultiset`, `HashMap`/`HashSet` shims, `Vec` for `Seq`, ...). Their
-/// *definitions* must never be folded into an engine block — folding would
-/// monomorphize the crate-visible type in place and shadow the runtime
-/// routing. (Matters when a `#[vcheck]`/`#[vcheck_axiom]` contract references the
-/// carrier from the same file that defines it, e.g. vstd's multiset.rs.)
+/// Carriers exec_spec routes to runtime models; folding their definitions would shadow that routing.
 pub fn is_routed_spec_carrier(name: &str) -> bool {
     matches!(name, "Seq" | "Set" | "Map" | "Multiset")
 }
 
-/// Free spec-fn-like names that are built into the engine / Verus prelude and
-/// therefore always resolvable without a sibling definition or `#[vcheck_provide]`.
-/// These must not be flagged as unresolved external specs.
+/// Engine/prelude builtins that never need a sibling or `#[vcheck_provide]`.
 pub fn is_builtin_free_spec_fn(name: &str) -> bool {
     matches!(
         name,
         "arbitrary" | "spec_affirm" | "old"
-        // Verus arithmetic builtins (`add(a, b)`, `sub(a, b)`, `mul(a, b)`).
-        // The engine lowers these to wrapping-arithmetic at call sites
-        // inside `exec_spec::compile_expr`, so they shouldn't fire the
-        // unresolved-spec-fn diagnostic.
+        // lowered to wrapping arithmetic by `exec_spec::compile_expr`
         | "add" | "sub" | "mul"
-        // `call_ensures/requires(f, args, ret)` is Verus's spec-side
-        // "function f produces ret when called with args" relation.
         | "call_ensures"
         | "call_requires"
-        // `cloned::<T>(a, b)`
         | "cloned"
     )
 }
 
-/// Infer the most plausible fully-qualified path for an unresolved free spec
-/// fn `name`, using the sibling `use` index. Falls back to any glob-imported
-/// module, then to the bare name.
 pub fn infer_path_for(name: &str, use_index: &HashMap<String, String>) -> String {
     if let Some(p) = use_index.get(name) {
         return p.clone();
     }
-    // Glob fallback: if exactly one `a::b::*` is in scope, suggest `a::b::name`.
     let globs: Vec<&String> = use_index.keys().filter(|k| k.ends_with("::*")).collect();
     if globs.len() == 1 {
         let base = globs[0].trim_end_matches("::*");
@@ -473,7 +412,6 @@ pub fn infer_path_for(name: &str, use_index: &HashMap<String, String>) -> String
     name.to_string()
 }
 
-/// Construct the tier-aware diagnostic message for an unresolved free spec fn.
 pub fn unresolved_spec_fn_message(name: &str, inferred_path: &str) -> String {
     let path_is_known = inferred_path != name;
     let location = if path_is_known {

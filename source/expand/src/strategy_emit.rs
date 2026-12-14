@@ -2,8 +2,7 @@
 
 use super::*;
 
-/// Build a `BoxedStrategy` expression for a single field type. The strategy
-/// produces the harness type (user's own type for user-defined elements).
+/// Samples the harness type (the user's own type for user-defined elements).
 pub fn strategy_for_type(ty: &Type, user_types: &HashSet<String>) -> Result<TokenStream2, Error> {
     let field_ty = field_harness_type(ty, user_types)?;
     Ok(quote! {
@@ -11,9 +10,8 @@ pub fn strategy_for_type(ty: &Type, user_types: &HashSet<String>) -> Result<Toke
     })
 }
 
-/// `ToExecModel` for an exec record, which models itself.
+/// An exec record models itself.
 fn exec_record_to_exec_impl(name: &Ident) -> TokenStream2 {
-    let conv = to_exec_fn_name(name);
     quote! {
         impl ::verus_spec_check::ToExecModel for #name {
             type Exec = #name;
@@ -21,26 +19,16 @@ fn exec_record_to_exec_impl(name: &Ident) -> TokenStream2 {
                 ::std::clone::Clone::clone(self)
             }
         }
-        #[allow(non_snake_case)]
-        fn #conv(self_value: &#name) -> #name {
-            <#name as ::verus_spec_check::ToExecModel>::to_exec_model(self_value)
-        }
     }
 }
 
-/// Emit everything the harness needs for a user-defined struct:
-///   - `VcheckStrategy for <Struct>` (samples the user's OWN type)
-///   - manual `Clone` + `Debug` (we can't derive on the Verus type without
-///     tripping Verus's auto-derive checks)
-///   - `__vcheck_to_exec_<Struct>(&Struct) -> ExecStruct` converter.
+/// Manual `Clone`/`Debug` since deriving on the Verus type trips Verus's auto-derive checks.
 pub fn emit_struct_support(
     item_struct: &ItemStruct,
     user_types: &HashSet<String>,
 ) -> Result<TokenStream2, Error> {
     let name = &item_struct.ident;
     let exec_name = format_ident!("Exec{}", name);
-    let conv = to_exec_fn_name(name);
-
     let clone_impl = emit_clone_impl_struct(name, &item_struct.fields);
     let debug_impl = emit_debug_impl_struct(name, &item_struct.fields);
 
@@ -111,7 +99,6 @@ pub fn emit_struct_support(
         });
     }
 
-    // Converter body.
     let conv_body = match &item_struct.fields {
         Fields::Named(named) => {
             let inits = named.named.iter().map(|f| {
@@ -143,11 +130,6 @@ pub fn emit_struct_support(
             }
         }
         impl ::verus_spec_check::VcheckSpecCompanion for #name {}
-        // Back-compat free fn (used by older call sites); delegates to the trait.
-        #[allow(non_snake_case)]
-        fn #conv(self_value: &#name) -> #exec_name {
-            <#name as ::verus_spec_check::ToExecModel>::to_exec_model(self_value)
-        }
     })
 }
 
@@ -157,8 +139,6 @@ pub fn emit_enum_support(
 ) -> Result<TokenStream2, Error> {
     let name = &item_enum.ident;
     let exec_name = format_ident!("Exec{}", name);
-    let conv = to_exec_fn_name(name);
-
     if item_enum.variants.is_empty() {
         return Err(Error::new_spanned(
             item_enum,
@@ -191,7 +171,6 @@ pub fn emit_enum_support(
                         .prop_map(|#tuple_pat| #name::#vname { #(#field_names),* })
                         .boxed()
                 });
-                // converter arm
                 let conv_inits = named.named.iter().map(|f| {
                     let fname = f.ident.as_ref().unwrap();
                     let conv_field =
@@ -271,9 +250,5 @@ pub fn emit_enum_support(
             }
         }
         impl ::verus_spec_check::VcheckSpecCompanion for #name {}
-        #[allow(non_snake_case)]
-        fn #conv(self_value: &#name) -> #exec_name {
-            <#name as ::verus_spec_check::ToExecModel>::to_exec_model(self_value)
-        }
     })
 }

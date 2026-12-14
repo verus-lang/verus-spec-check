@@ -1,36 +1,8 @@
-//! Support for lifting inline forall and exists quantifiers
+//! Lifting of inline `forall`/`exists` quantifiers in contract clauses.
 
 use super::*;
 
-/// Bounded-domain quantifier lowering for higher-order contracts.
-///
-/// Rewrites the two `contains`-bounded quantifier shapes into linear scans
-/// over the (runtime) sequence, so clauses like
-///
-/// ```text
-/// forall|elem: T| s.contains(elem) ==> call_ensures(pred, (&elem,), true)
-/// exists|elem: T| s.contains(elem) && call_ensures(pred, (&elem,), true)
-/// ```
-///
-/// become
-///
-/// ```text
-/// (s).iter().cloned().all(|elem: T| call_ensures(pred, (&elem,), true))
-/// (s).iter().cloned().any(|elem: T| call_ensures(pred, (&elem,), true))
-/// ```
-///
-/// The bound `s` and the body are left intact for the `ContractRewriter`
-/// to lower afterwards (views, `old()` snapshots, `call_ensures` on
-/// sampled predicates). `.cloned()` makes the binder an owned `T` at
-/// runtime, matching its spec-side type, so `&elem` in the body is `&T`.
-///
-/// GATED: fires only when the closure body mentions a sampled predicate
-/// ident. Everything else keeps the existing behavior (quantifier lifting
-/// into a synthetic spec fn compiled by exec_spec).
-///
-/// `#[trigger]` attributes inside the rewritten quantifier are stripped —
-/// they are SMT instrumentation with no runtime meaning (and are not
-/// valid Rust in expression position).
+/// Lowers `contains`-guarded quantifiers over sampled predicates to `.iter().cloned().all/any` scans.
 pub fn rewrite_pred_bounded_quantifiers(expr: &mut Expr, sampled_pred_idents: &HashSet<String>) {
     use verus_syn::{visit_mut, BinOp};
     struct R<'a> {
@@ -40,7 +12,6 @@ pub fn rewrite_pred_bounded_quantifiers(expr: &mut Expr, sampled_pred_idents: &H
         fn mentions_pred(&self, e: &Expr) -> bool {
             let toks = quote! { #e }.to_string();
             self.preds.iter().any(|p| {
-                // Cheap ident scan on token text with boundary chars.
                 toks.split(|c: char| !c.is_alphanumeric() && c != '_')
                     .any(|w| w == p)
             })
@@ -48,11 +19,8 @@ pub fn rewrite_pred_bounded_quantifiers(expr: &mut Expr, sampled_pred_idents: &H
     }
     impl<'a> VisitMut for R<'a> {
         fn visit_expr_mut(&mut self, e: &mut Expr) {
-            // Recurse first so nested quantifiers rewrite inside-out.
+            // recurse first so nested quantifiers rewrite inside-out
             visit_mut::visit_expr_mut(self, e);
-            // Closure-method form: `<seq>.all(|x| body)` / `<seq>.any(|x| body)`
-            // where the body mentions a sampled pred. Same lowering as the
-            // quantifier forms: linear scan with an owned binder.
             if let Expr::MethodCall(mc) = e {
                 let m = mc.method.to_string();
                 if (m == "all" || m == "any") && mc.args.len() == 1 {
@@ -96,7 +64,6 @@ pub fn rewrite_pred_bounded_quantifiers(expr: &mut Expr, sampled_pred_idents: &H
             if !self.mentions_pred(&closure.body) {
                 return;
             }
-            // Peel parens/blocks around the body.
             let mut body: &Expr = &closure.body;
             loop {
                 match body {
@@ -105,15 +72,12 @@ pub fn rewrite_pred_bounded_quantifiers(expr: &mut Expr, sampled_pred_idents: &H
                     _ => break,
                 }
             }
-            // Match `<guard> ==> <rest>` (forall) / `<guard> && <rest>` (exists),
-            // where <guard> is `<seq>.contains(<binder>)`.
             let Expr::Binary(bin) = body else { return };
             let op_ok = (is_forall && matches!(bin.op, BinOp::Imply(_)))
                 || (is_exists && matches!(bin.op, BinOp::And(_)));
             if !op_ok {
                 return;
             }
-            // Guard may carry a `#[trigger]` attribute; matching ignores attrs.
             let mut guard: &Expr = &bin.left;
             loop {
                 match guard {
@@ -153,9 +117,7 @@ pub fn rewrite_pred_bounded_quantifiers(expr: &mut Expr, sampled_pred_idents: &H
     r.visit_expr_mut(expr);
 }
 
-/// Remove `#[trigger]` / `#[auto]` attributes from every expression in the
-/// tree. These are SMT trigger annotations — meaningless (and un-compilable)
-/// in the runtime harness.
+/// SMT trigger annotations don't compile in the runtime harness.
 pub fn strip_trigger_attrs(expr: &mut Expr) {
     use verus_syn::visit_mut;
     struct S;
@@ -173,8 +135,6 @@ pub fn strip_trigger_attrs(expr: &mut Expr) {
     S.visit_expr_mut(expr);
 }
 
-/// Mutable access to an expression's outer attributes, for the variants
-/// that can carry them in contract positions.
 pub fn expr_attrs_mut(e: &mut Expr) -> Option<&mut Vec<verus_syn::Attribute>> {
     match e {
         Expr::MethodCall(x) => Some(&mut x.attrs),
@@ -190,8 +150,6 @@ pub fn expr_attrs_mut(e: &mut Expr) -> Option<&mut Vec<verus_syn::Attribute>> {
     }
 }
 
-/// Detects whether an expression contains a `forall` or `exists` quantifier.
-/// We walk the AST with verus_syn's read-only visitor.
 pub fn contains_quantifier(expr: &Expr) -> bool {
     struct QFinder {
         found: bool,
@@ -210,11 +168,7 @@ pub fn contains_quantifier(expr: &Expr) -> bool {
     f.found
 }
 
-/// Free-variable analysis: collect all simple-path identifiers reachable from
-/// `expr` that are NOT bound locally by a closure / let / pattern. This is a
-/// best-effort pass — when in doubt it returns the ident as a free variable
-/// (the worst case is that the synthetic spec fn carries an unused
-/// parameter, which is benign).
+/// Best effort: unsure idents count as free (worst case an unused param).
 pub fn collect_free_idents(expr: &Expr, exclude_built_ins: bool) -> Vec<String> {
     struct Collector {
         bound: Vec<String>,
@@ -223,15 +177,11 @@ pub fn collect_free_idents(expr: &Expr, exclude_built_ins: bool) -> Vec<String> 
     }
     impl Collector {
         fn is_built_in(&self, name: &str) -> bool {
-            // Don't capture commonly-used type / module names that are not
-            // actual local variables. Verus / Rust language keywords aren't
-            // visited as ident expressions.
             matches!(name, "true" | "false" | "Some" | "None" | "Ok" | "Err")
         }
     }
     impl<'a> Visit<'a> for Collector {
         fn visit_expr_closure(&mut self, c: &'a verus_syn::ExprClosure) {
-            // Closure params: bind each ident pattern in the body scope.
             let snapshot = self.bound.len();
             for input in &c.inputs {
                 collect_pat_binders(&input.pat, &mut self.bound);
@@ -256,7 +206,7 @@ pub fn collect_free_idents(expr: &Expr, exclude_built_ins: bool) -> Vec<String> 
             verus_syn::visit::visit_expr_path(self, p);
         }
         fn visit_local(&mut self, l: &'a verus_syn::Local) {
-            // Visit the init expression in the OLD scope, then bind.
+            // init is visited in the old scope, before binding
             if let Some(init) = &l.init {
                 verus_syn::visit::visit_expr(self, &init.expr);
             }
@@ -296,97 +246,7 @@ pub fn collect_free_idents(expr: &Expr, exclude_built_ins: bool) -> Vec<String> 
     c.free
 }
 
-/// Walk a contract clause and detect references the macro definitely cannot
-/// turn into a runnable form. Returns a descriptive error if found.
-///
-/// NOTE: method calls on user-typed receivers are not flagged here. They are
-/// always lowered to `<T as ToExecModel>::to_exec_model(..)
-/// .exec_<m>()`, which resolves across files by trait/path. If the type was
-/// never `#[vcheck_provide]`'d, the `on_unimplemented` diagnostics on
-/// `ToExecModel` / `VcheckSpecCompanion` fire at the harness call site — a
-/// better, localized error than a macro-time guess. This function is retained
-/// as a hook for future high-confidence checks; currently it accepts
-/// everything.
-pub fn check_clause_resolvable(
-    _clause: &Expr,
-    _spec_fn_names: &HashSet<String>,
-    _user_typed_idents: &HashMap<String, Ident>,
-    _self_ident: Option<&Ident>,
-) -> Result<(), Error> {
-    Ok(())
-}
-
-#[allow(dead_code)]
-pub fn check_clause_resolvable_unused(
-    clause: &Expr,
-    spec_fn_names: &HashSet<String>,
-    user_typed_idents: &HashMap<String, Ident>,
-    self_ident: Option<&Ident>,
-) -> Result<(), Error> {
-    struct Checker<'a> {
-        spec_fn_names: &'a HashSet<String>,
-        user_typed_idents: &'a HashMap<String, Ident>,
-        self_ident: Option<&'a Ident>,
-        error: Option<Error>,
-    }
-    impl<'a> Checker<'a> {
-        fn receiver_is_user_typed(&self, recv: &Expr) -> bool {
-            if let Some(name) = ident_of_expr(recv) {
-                if self.user_typed_idents.contains_key(&name) {
-                    return true;
-                }
-                if let Some(s) = self.self_ident {
-                    if name == s.to_string() {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-    }
-    impl<'ast, 'a> Visit<'ast> for Checker<'a> {
-        fn visit_expr_method_call(&mut self, mc: &'ast verus_syn::ExprMethodCall) {
-            let method = mc.method.to_string();
-            if self.error.is_none()
-                && self.receiver_is_user_typed(&mc.receiver)
-                && !self.spec_fn_names.contains(&method)
-                && !is_known_runtime_method(&method)
-            {
-                self.error = Some(Error::new_spanned(
-                    &mc.method,
-                    format!(
-                        "verus_spec_check: the contract calls `.{method}(...)`, but `{method}` is \
-                         not a spec fn defined inside this verus_spec_check_unverified! block.\n\n\
-                         The harness needs a runnable companion (`exec_{method}`) to evaluate \
-                         this clause, and the macro can only generate one for spec fns it can \
-                         see between its own braces. If `{method}` is defined in another module \
-                         or file, the macro cannot reach it.\n\n\
-                         Fix: move the spec fn `{method}` (and any types/spec fns it depends on) \
-                         into this same `verus_spec_check_unverified! {{ ... }}` block.",
-                        method = method
-                    ),
-                ));
-            }
-            verus_syn::visit::visit_expr_method_call(self, mc);
-        }
-    }
-    let mut c = Checker {
-        spec_fn_names,
-        user_typed_idents,
-        self_ident,
-        error: None,
-    };
-    c.visit_expr(clause);
-    match c.error {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
-}
-
-/// Methods the engine / runtime knows how to compile on exec values. These
-/// are NOT spec fns the user defined, so they must not be flagged as
-/// "unresolved spec method". Mirrors the method list in exec_spec.rs plus
-/// the deep_view bridge.
+/// Exec-side methods (exec_spec.rs list plus deep_view), not user spec fns.
 pub fn is_known_runtime_method(name: &str) -> bool {
     matches!(
         name,
@@ -426,13 +286,7 @@ pub fn is_known_runtime_method(name: &str) -> bool {
     )
 }
 
-/// Rewrite `int` / `nat` types appearing as quantifier-bound variable types
-/// (in `forall`/`exists` closure params) to runtime equivalents (`i64`/`u64`).
-/// The engine's `exec_spec` rejects spec-only `int`/`nat` for quantified vars,
-/// so the lift pass needs to swap them before producing the synthetic spec
-/// fn body. The rewrite is conservative — it only touches *closure
-/// parameter* types, not arbitrary type positions, so spec-side semantics
-/// (like `s.len()` returning `nat`) are preserved.
+/// Only closure param types change, since exec_spec rejects `int`/`nat` quantifier binders.
 pub fn rewrite_int_nat_in_quantifiers(expr: &mut Expr) {
     struct R;
     impl VisitMut for R {
@@ -466,13 +320,7 @@ pub fn rewrite_int_nat_in_quantifiers(expr: &mut Expr) {
     R.visit_expr_mut(expr);
 }
 
-/// For a clause that contains an inline quantifier, lift the entire clause
-/// into a synthetic `spec fn __vcheck_clause_<n>(...)`. Returns:
-///   - the synthetic spec fn (as an `ItemFn` to push into engine_items)
-///   - a replacement clause that calls it: `__vcheck_clause_n(arg1, arg2, ...)`
-///
-/// Free-variable analysis selects which params of the exec fn (and which
-/// `result` ident, if any) the clause captures.
+/// Lifts a quantified clause into `spec fn __vcheck_clause_<n>` and returns the fn plus its call.
 pub fn lift_quantified_clause(
     clause: &Expr,
     exec_fn_name: &Ident,
@@ -486,34 +334,17 @@ pub fn lift_quantified_clause(
     *counter += 1;
     let synth_name = format_ident!("__vcheck_clause_{}_{}", exec_fn_name, id);
 
-    // Engine restriction: quantifier-bound variables must be a runtime
-    // primitive int (`u32`, `i64`, etc.); `int` / `nat` are spec-only and
-    // rejected. Rewrite the spec types to runtime equivalents (`int -> i64`,
-    // `nat -> u64`) before lifting so contracts written in spec arithmetic
-    // can still be vcheck'd.
     let mut clause = clause.clone();
     rewrite_int_nat_in_quantifiers(&mut clause);
 
-    // Give the return-value binder a hygienic name inside the synthetic
-    // clause spec fn. The `exec_spec` companion generator names its own
-    // return value `res`, so a contract whose return binder is literally
-    // `res` (the vstd convention, e.g. `-> (res: Vec<T>)`) would produce a
-    // synthetic fn with a param `res` colliding with that internal return.
-    // Rename it up-front to a reserved alias; the call site still passes the
-    // real return value.
+    // exec_spec names its own return `res`, so a `res` binder would collide
     let ret_alias = format_ident!("__vcheck_ret_val");
     if let Some(ri) = return_ident {
         rename_ident_in_expr(&mut clause, &ri.to_string(), &ret_alias);
     }
 
-    // Handle `old(<param>)` inside the clause. A synthetic clause spec fn is a
-    // pure function of its arguments, so the `&mut` pre-state can't be
-    // recovered inside its body — it must be passed as its own parameter.
-    // Rewrite each `old(<p>)` to a fresh `__vcheck_old_<p>` ident here; below we
-    // add a matching synthetic param and pass `old(<p>).deep_view()` at the
-    // call site, where the ContractRewriter lowers `old(..)` to the snapshot.
+    // a pure spec fn can't recover `&mut` pre-state, so `old(p)` becomes its own param
     let old_param_names = collect_old_call_params(&clause);
-    // (alias_string, original_ident, spec_type) for each `old(<param>)`.
     let mut old_aliases: Vec<(String, Ident, TokenStream2)> = Vec::new();
     for name in &old_param_names {
         if let Some((orig, spec_ty)) = param_specs.iter().find(|(p, _)| &p.to_string() == name) {
@@ -523,7 +354,6 @@ pub fn lift_quantified_clause(
         }
     }
 
-    // Exec record roots: ident -> (record type, call-site expression)
     let mut record_roots: HashMap<String, (String, TokenStream2)> = HashMap::new();
     for (id, spec_ty) in param_specs {
         let ty_name = spec_ty.to_string();
@@ -545,7 +375,6 @@ pub fn lift_quantified_clause(
         }
     }
 
-    // Record field projections become their own view-typed params
     let mut sig_params: Vec<(Ident, TokenStream2)> = Vec::new();
     let mut call_args: Vec<TokenStream2> = Vec::new();
     if !record_roots.is_empty() {
@@ -582,31 +411,18 @@ pub fn lift_quantified_clause(
     }
 
     for free_name in &free {
-        // Match against an `old(<param>)` alias: synthetic param carries the
-        // pre-state spec type; the call site passes `old(<orig>).deep_view()`
-        // so the ContractRewriter lowers it to the pre-call snapshot.
         if let Some((alias, orig, spec_ty)) = old_aliases.iter().find(|(a, _, _)| a == free_name) {
             let alias_id = format_ident!("{}", alias);
             sig_params.push((alias_id, spec_ty.clone()));
             call_args.push(quote! { old(#orig).deep_view() });
             continue;
         }
-        // Match against fn parameters first.
         if let Some((id, spec_ty)) = param_specs.iter().find(|(p, _)| p == free_name) {
             sig_params.push((id.clone(), spec_ty.clone()));
-            // The harness call passes `<param>.deep_view()` for the spec
-            // type; that's already handled by ContractRewriter when it sees
-            // the synthetic spec fn — except the synthetic spec fn ITSELF
-            // takes the spec type and the rewriter gets the call form. We
-            // want the call site of the lifted clause to read
-            // `__vcheck_clause_n(<param>.deep_view(), ...)`, then the existing
-            // rewriter strips `.deep_view()` per param shape.
+            // the rewriter later strips `.deep_view()` per param shape
             call_args.push(quote! { #id.deep_view() });
             continue;
         }
-        // Match against the return ident (now renamed to `ret_alias` in the
-        // clause body above). The synthetic param uses the hygienic alias,
-        // but the call site passes the real return value.
         if let Some(ri) = return_ident {
             if free_name == &ret_alias.to_string() {
                 let spec_ty = return_shape_to_spec_type(return_shape);
@@ -615,13 +431,11 @@ pub fn lift_quantified_clause(
                 continue;
             }
         }
-        // Free vars that don't bind to params: skip silently. They're
-        // probably constants or names from the surrounding module.
+        // unbound free vars are likely module constants
     }
 
     let sig_param_decls = sig_params.iter().map(|(n, t)| quote! { #n: #t });
 
-    // Emit the synthetic spec fn.
     let body = clause.clone();
     let synth_fn = quote! {
         spec fn #synth_name(#(#sig_param_decls),*) -> bool {
@@ -636,12 +450,10 @@ pub fn lift_quantified_clause(
 /// Replaces exec record field chains with fresh alias idents.
 struct RecordFieldAliaser<'a> {
     roots: &'a HashMap<String, (String, TokenStream2)>,
-    /// (alias, spec type, call-site argument), one per distinct chain.
     aliases: Vec<(Ident, TokenStream2, TokenStream2)>,
 }
 
 impl<'a> RecordFieldAliaser<'a> {
-    /// Record type and call-site form of a place rooted at a record.
     fn record_place(&self, e: &Expr) -> Option<(String, TokenStream2)> {
         match e {
             Expr::Paren(p) => self.record_place(&p.expr),
@@ -654,7 +466,6 @@ impl<'a> RecordFieldAliaser<'a> {
         }
     }
 
-    /// Declared type and call-site form of `<record place>.<field>`.
     fn field_chain(&self, e: &Expr) -> Option<(Type, TokenStream2)> {
         let Expr::Field(f) = e else { return None };
         let (record, base_cs) = self.record_place(&f.base)?;
@@ -712,37 +523,22 @@ pub fn return_shape_to_spec_type(shape: &ReturnShape) -> TokenStream2 {
         | ReturnShape::RefSlice(e)
         | ReturnShape::MutRefSlice(e)
         | ReturnShape::OwnedVecDeque(e) => {
-            let inner = match e {
-                ParamElem::Primitive(t) => quote! { #t },
-                ParamElem::UserType(n) => quote! { #n },
-            };
+            let inner = e.spec_type();
             quote! { Seq<#inner> }
         }
-        ReturnShape::OwnedArray(e, _)
-        | ReturnShape::RefArray(e, _)
-        | ReturnShape::MutRefArray(e, _) => {
-            let inner = match e {
-                ParamElem::Primitive(t) => quote! { #t },
-                ParamElem::UserType(n) => quote! { #n },
-            };
+        ReturnShape::OwnedArray(e)
+        | ReturnShape::RefArray(e)
+        | ReturnShape::MutRefArray(e) => {
+            let inner = e.spec_type();
             quote! { Seq<#inner> }
         }
         ReturnShape::OwnedOption(e) => {
-            let inner = match e {
-                ParamElem::Primitive(t) => quote! { #t },
-                ParamElem::UserType(n) => quote! { #n },
-            };
+            let inner = e.spec_type();
             quote! { Option<#inner> }
         }
         ReturnShape::OwnedResult(t, e) => {
-            let tt = match t {
-                ParamElem::Primitive(t) => quote! { #t },
-                ParamElem::UserType(n) => quote! { #n },
-            };
-            let et = match e {
-                ParamElem::Primitive(t) => quote! { #t },
-                ParamElem::UserType(n) => quote! { #n },
-            };
+            let tt = t.spec_type();
+            let et = e.spec_type();
             quote! { Result<#tt, #et> }
         }
         ReturnShape::OwnedHashMap => quote! { Map<_, _> },

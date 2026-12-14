@@ -1,15 +1,9 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
-// Attribute helpers
-// ---------------------------------------------------------------------------
-
-/// Sentinel doc attribute the `#[vcheck]` strip pass leaves behind on impl
-/// methods that were originally marked 
+/// Doc-attr marker left on fns and impl methods that were originally `#[vcheck]`.
 pub const VERUS_SPEC_CHECK_HARNESS_SENTINEL: &str = "__verus_spec_check_harness_marker__";
 
-/// Lenient match for our marker attributes, mirroring `collect_attrs`:
-/// accepts `#[m]`, `#[contrib::m]`, `#[vstd::contrib::m]`.
+/// Accepts `#[m]`, `#[contrib::m]`, `#[vstd::contrib::m]`.
 pub fn attr_is(attr: &Attribute, name: &str) -> bool {
     let path = attr.path();
     if path.leading_colon.is_some() {
@@ -73,7 +67,6 @@ pub fn item_has_attr(item: &Item, name: &str) -> bool {
     item_attrs(item).map_or(false, |attrs| attrs.iter().any(|a| attr_is(a, name)))
 }
 
-/// Find the span of an attribute named `name` on `item` (for error reporting).
 pub fn item_attr_span(item: &Item, name: &str) -> Option<proc_macro2::Span> {
     item_attrs(item)?
         .iter()
@@ -87,7 +80,6 @@ pub fn item_attr_span(item: &Item, name: &str) -> Option<proc_macro2::Span> {
         })
 }
 
-/// Find the span of an attribute named `name` on an impl-item fn.
 pub fn impl_fn_attr_span(f: &verus_syn::ImplItemFn, name: &str) -> Option<proc_macro2::Span> {
     f.attrs.iter().find(|a| attr_is(a, name)).map(|a| {
         a.path()
@@ -98,16 +90,10 @@ pub fn impl_fn_attr_span(f: &verus_syn::ImplItemFn, name: &str) -> Option<proc_m
     })
 }
 
-/// Item kinds `#[vcheck_provide]` knows how to fold into the engine block.
-/// Returns a static description of the item kind for error messages, or None
-/// when the item kind is supported.
+/// Description of the unsupported item kind for errors, or None if supported.
 pub fn vcheck_provide_unsupported_item_kind(item: &Item) -> Option<&'static str> {
     match item {
-        // Supported: types, free fns (spec or exec), inherent impl blocks
-        // (generic or not), `assume_specification` items (which the pass
-        // synthesizes into an exec wrapper that gets vcheck'd), and trait
-        // impl blocks (which the pass pre-rewrites to inherent shape with
-        // mangled method names).
+        // trait impls are pre-rewritten to inherent shape; assume_specification gets an exec wrapper
         Item::Struct(_) | Item::Enum(_) | Item::Fn(_) | Item::AssumeSpecification(_) => None,
         Item::Impl(_) => None,
         Item::Trait(_) => Some("a trait declaration"),
@@ -125,10 +111,7 @@ pub fn vcheck_provide_unsupported_item_kind(item: &Item) -> Option<&'static str>
     }
 }
 
-/// True if `f` is a body-less spec fn (i.e. an `uninterp spec fn` or a spec fn
-/// declared without a body that the parser flagged with a deprecation warning).
-/// The exec_spec engine cannot compile body-less specs into runnable companions,
-/// so we surface a tailored error before invoking it.
+/// Body-less spec fn; exec_spec cannot compile these, so we error early.
 pub fn is_uninterp_spec_fn(f: &ItemFn) -> bool {
     matches!(f.sig.mode, FnMode::Spec(..) | FnMode::SpecChecked(..))
         && (f.semi_token.is_some() || f.block.stmts.is_empty())
@@ -139,8 +122,7 @@ pub fn impl_fn_is_uninterp_spec(f: &verus_syn::ImplItemFn) -> bool {
         && (f.semi_token.is_some() || f.block.stmts.is_empty())
 }
 
-/// Lenient match for a macro invocation path: `m!`, `contrib::m!`,
-/// `vstd::contrib::m!`.
+/// Accepts `m!`, `contrib::m!`, `vstd::contrib::m!`.
 pub fn macro_path_is(mac: &verus_syn::Macro, name: &str) -> bool {
     let path = &mac.path;
     if path.leading_colon.is_some() {
@@ -156,8 +138,6 @@ pub fn macro_path_is(mac: &verus_syn::Macro, name: &str) -> bool {
     }
 }
 
-/// If `item` is an `external_vcheck_provide! { ... }` invocation, return the names
-/// of the spec fns it provides
 pub fn external_provide_names(item: &Item) -> Option<Vec<String>> {
     if let Item::Macro(m) = item {
         if macro_path_is(&m.mac, "external_vcheck_provide") {
@@ -183,11 +163,7 @@ pub fn strip_attr_impl_fn(f: &mut verus_syn::ImplItemFn, name: &str) {
     f.attrs.retain(|a| !attr_is(a, name));
 }
 
-
-
-/// Replace `#[vcheck]` on an impl method with the sentinel doc attribute. Used
-/// in place of `strip_attr_impl_fn(f, "vcheck")` when we want classify to know
-/// which methods were originally marked.
+/// Sentinel lets classify know which methods were originally marked.
 pub fn convert_vcheck_to_sentinel_impl_fn(f: &mut verus_syn::ImplItemFn) {
     let was_marked = f.attrs.iter().any(|a| attr_is(a, "vcheck"));
     f.attrs.retain(|a| !attr_is(a, "vcheck"));
@@ -198,18 +174,7 @@ pub fn convert_vcheck_to_sentinel_impl_fn(f: &mut verus_syn::ImplItemFn) {
     }
 }
 
-/// Free-fn counterpart of [`convert_vcheck_to_sentinel_impl_fn`]: replace
-/// `#[vcheck]` on a FREE fn with the harness sentinel, so classify can
-/// distinguish "was explicitly `#[vcheck]`-marked" from "context item that
-/// rode along". Without this trace, a marked fn whose contract clauses
-/// were removed (spec ablation, refactoring) silently stopped producing
-/// a harness — a green run that tested nothing. Classify now turns that
-/// shape into a compile error, which requires knowing the marker was
-/// there.
-///
-/// Non-fn items (impls, structs) keep plain-strip behavior: the impl
-/// path stamps its METHODS individually, and a sentinel on the impl
-/// item itself would be dead weight.
+/// Sentinel lets classify reject a marked fn whose contract vanished (else a green run tests nothing).
 pub fn convert_vcheck_to_sentinel_item(item: &mut Item) {
     let was_marked = matches!(item, Item::Fn(_))
         && item_attrs(item)
@@ -224,10 +189,6 @@ pub fn convert_vcheck_to_sentinel_item(item: &mut Item) {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Item identity helpers
-// ---------------------------------------------------------------------------
 
 pub fn type_def_name(item: &Item) -> Option<Ident> {
     match item {

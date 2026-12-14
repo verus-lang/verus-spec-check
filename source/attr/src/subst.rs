@@ -1,17 +1,6 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
-// Generics / instantiation
-// ---------------------------------------------------------------------------
-
-/// A substitution map carrying both type-param and const-param bindings the
-/// user supplied at a `#[vcheck(...)]` callsite. Type bindings (e.g.
-/// `#[vcheck(T = u64)]`) live in `map`; const-generic bindings (e.g.
-/// `#[vcheck(N = 4)]`) live in `consts`. The two maps are kept parallel rather
-/// than merged because their substitution semantics differ — type-params
-/// substitute inside `Type` nodes (visit_type_mut), const-params substitute
-/// inside expression positions of `[T; N]` arrays and turbofish const args
-/// (visit_expr_mut + a `Type::Array` case).
+/// `#[vcheck(T = u64, N = 4)]` bindings; types and consts are kept apart since they substitute in different positions.
 #[derive(Clone, Default, Debug)]
 pub struct Subst {
     pub map: HashMap<String, Type>,
@@ -23,8 +12,7 @@ impl Subst {
         self.map.is_empty() && self.consts.is_empty()
     }
 
-    /// Equality on textual representation of the bound types and const
-    /// expressions — robust enough for the conflict-detection use case.
+    /// Compares textual renderings, enough for conflict detection.
     pub fn agrees_with(&self, other: &Subst) -> bool {
         if self.map.len() != other.map.len() {
             return false;
@@ -47,7 +35,6 @@ impl Subst {
         true
     }
 
-    /// Pretty-print as `K = T, N = 4` for diagnostics.
     pub fn render(&self) -> String {
         let mut keys: Vec<(&String, String)> = self
             .map
@@ -67,16 +54,7 @@ impl Subst {
     }
 }
 
-/// Parse the body of a `#[vcheck(K = T, V = U)]` (or `#[vcheck_provide(...)]`)
-/// attribute into a `Subst`.
-///
-/// Each pair's RHS is first attempted as a `Type` (for type-param bindings),
-/// and on parse failure as an `Expr` (for const-param bindings like
-/// `#[vcheck(N = 4)]`). The resolution into the type vs. const map is delayed
-/// to the substitution step, where we look at the surrounding item's
-/// generics to decide which slot a given key goes into. This keeps parsing
-/// liberal so a malformed entry doesn't kill the whole `#[vcheck(...)]`. Returns
-/// `None` if `attr` is the bare `#[vcheck]` form (no parens).
+/// Parses `#[vcheck(K = T, ...)]`; `None` for bare `#[vcheck]`. Type-vs-const is decided later from the item's generics.
 pub fn parse_marker_subst(attr: &Attribute) -> Option<Subst> {
     let tokens = match &attr.meta {
         Meta::Path(_) => return None,
@@ -87,10 +65,7 @@ pub fn parse_marker_subst(attr: &Attribute) -> Option<Subst> {
     use verus_syn::punctuated::Punctuated;
     use verus_syn::Token;
 
-    /// A single `K = <Type-or-Expr>` pair. `value` carries the RHS as raw
-    /// tokens so we can speculatively re-parse it as a `Type` first and an
-    /// `Expr` second; this avoids the order-dependent failure mode where a
-    /// `Type` parse consumes input even when it's actually an `Expr`.
+    /// RHS kept as raw tokens so it can be re-parsed as `Type` then `Expr`.
     struct Pair {
         key: Ident,
         _eq: Token![=],
@@ -100,9 +75,6 @@ pub fn parse_marker_subst(attr: &Attribute) -> Option<Subst> {
         fn parse(input: verus_syn::parse::ParseStream) -> verus_syn::parse::Result<Self> {
             let key: Ident = input.parse()?;
             let _eq: Token![=] = input.parse()?;
-            // Greedily collect tokens until a comma at the current
-            // bracket-depth. This mirrors how attribute meta args are
-            // typically tokenized and lets us delay the Type-vs-Expr choice.
             let value: TokenStream2 = input.step(|cursor| {
                 let mut acc = TokenStream2::new();
                 let mut cur = *cursor;
@@ -130,24 +102,18 @@ pub fn parse_marker_subst(attr: &Attribute) -> Option<Subst> {
     let mut map = HashMap::new();
     let mut consts = HashMap::new();
     for p in pairs {
-        // Try Type first, then Expr. Both are valid surface forms; prefer
-        // the Type interpretation when both succeed because the common case
-        // is `T = u32`. The const-param path triggers only for entries like
-        // `N = 4`, which fail the Type parse since a bare integer literal
-        // isn't a Type.
+        // Prefer Type; `N = 4` fails it and falls to Expr.
         let v_ts = p.value.clone();
         if let Ok(ty) = verus_syn::parse2::<Type>(v_ts.clone()) {
             map.insert(p.key.to_string(), ty);
         } else if let Ok(e) = verus_syn::parse2::<Expr>(v_ts) {
             consts.insert(p.key.to_string(), e);
         }
-        // Silently drop unparseable RHS — caller's bad form, downstream
-        // errors will fire when the user tries to use the key.
+        // Unparseable RHS dropped; downstream errors fire on use.
     }
     Some(Subst { map, consts })
 }
 
-/// Find a `#[vcheck]`-family marker on an item and return its parsed subst.
 pub fn item_marker_subst(item: &Item, name: &str) -> Option<Subst> {
     item_attrs(item)?
         .iter()
@@ -162,8 +128,6 @@ pub fn impl_fn_marker_subst(f: &verus_syn::ImplItemFn, name: &str) -> Option<Sub
         .and_then(parse_marker_subst)
 }
 
-/// Returns the names of an item's type parameters (e.g. `["V"]` for
-/// `struct Stack<V> { ... }`). Empty for non-generic items.
 pub fn item_type_params(item: &Item) -> Vec<Ident> {
     let generics: Option<&Generics> = match item {
         Item::Struct(s) => Some(&s.generics),
@@ -185,8 +149,6 @@ pub fn item_type_params(item: &Item) -> Vec<Ident> {
         .unwrap_or_default()
 }
 
-/// Returns the names of an item's const-generic parameters (e.g. `["N"]` for
-/// `fn foo<const N: usize>() { ... }`). Empty for non-generic items.
 pub fn item_const_params(item: &Item) -> Vec<Ident> {
     let generics: Option<&Generics> = match item {
         Item::Struct(s) => Some(&s.generics),
@@ -208,8 +170,6 @@ pub fn item_const_params(item: &Item) -> Vec<Ident> {
         .unwrap_or_default()
 }
 
-/// Best-effort display name for diagnostics: type name for struct/enum/impl,
-/// fn name for fns, fallback to "item" otherwise.
 pub fn item_display_name(item: &Item) -> String {
     match item {
         Item::Struct(s) => s.ident.to_string(),
@@ -227,11 +187,7 @@ pub fn item_display_name(item: &Item) -> String {
     }
 }
 
-/// Strip the type-args from any in-block reference to a monomorphized sibling.
-/// After substitution, `struct Cell<V>` becomes `struct Cell` (no params), so
-/// references like `Cell<u64>` in fields, impl Self types, and turbofish
-/// uses must lose their `<u64>` to compile. Walks types and expr-paths;
-/// matches by single-segment ident name only.
+/// After monomorphization `Cell<V>` becomes `Cell`, so `Cell<u64>` references must lose their args.
 pub fn strip_type_args_for_names(item: &mut Item, names: &HashSet<String>) {
     if names.is_empty() {
         return;
@@ -261,11 +217,6 @@ pub fn strip_type_args_for_names(item: &mut Item, names: &HashSet<String>) {
     R { names }.visit_item_mut(item);
 }
 
-/// Apply a substitution to a `Type`. Replaces every single-segment
-/// `TypePath` whose ident is a key in `subst.map` with the bound type, and
-/// every `Type::Array(_, len)` whose `len` expression is a single-ident path
-/// matching a key in `subst.consts` with the bound expression — recursively
-/// inside generic args, references, slices, tuples, etc.
 pub fn substitute_type(ty: &mut Type, subst: &Subst) {
     if subst.is_empty() {
         return;
@@ -275,9 +226,7 @@ pub fn substitute_type(ty: &mut Type, subst: &Subst) {
     }
     impl<'a> VisitMut for R<'a> {
         fn visit_type_mut(&mut self, t: &mut Type) {
-            // First, pre-empt `Type::Path` whose head ident matches: replace
-            // the whole node, since `T<X>` doesn't make sense if `T` is a
-            // primitive.
+            // Replace the whole node, since `T<X>` is meaningless if `T` becomes a primitive.
             if let Type::Path(tp) = t {
                 if tp.qself.is_none()
                     && tp.path.leading_colon.is_none()
@@ -291,20 +240,13 @@ pub fn substitute_type(ty: &mut Type, subst: &Subst) {
                     }
                 }
             }
-            // `[T; N]`: recurse into `elem` (handled by visit_type_mut) AND
-            // substitute the length expression if it's a single-ident path
-            // matching a const-param key.
             if let Type::Array(arr) = t {
                 substitute_const_expr(&mut arr.len, self.subst);
             }
             verus_syn::visit_mut::visit_type_mut(self, t);
         }
         fn visit_path_arguments_mut(&mut self, args: &mut PathArguments) {
-            // Substitute const generic arguments inside `Foo::<T, N>` when
-            // `N` resolves to a const-bound key. We walk the args here
-            // because the default visitor would visit `GenericArgument::Const`
-            // expressions but our `visit_expr_mut` is currently scoped to
-            // const positions only via this path.
+            // Handled here because `visit_expr_mut` only reaches const positions via this path.
             if let PathArguments::AngleBracketed(ab) = args {
                 for arg in ab.args.iter_mut() {
                     if let GenericArgument::Const(e) = arg {
@@ -318,10 +260,6 @@ pub fn substitute_type(ty: &mut Type, subst: &Subst) {
     R { subst }.visit_type_mut(ty);
 }
 
-/// If `e` is a single-segment path expression matching a key in
-/// `subst.consts`, replace it with the bound expression. Otherwise no-op.
-/// The replacement is whole-expression: a const generic name appears in
-/// const position only, so we don't need to recurse into its substructure.
 pub fn substitute_const_expr(e: &mut Expr, subst: &Subst) {
     if subst.consts.is_empty() {
         return;
@@ -340,10 +278,7 @@ pub fn substitute_const_expr(e: &mut Expr, subst: &Subst) {
     }
 }
 
-/// Apply a substitution everywhere inside an item: field types, method
-/// signatures, return types, generic args inside expression paths in spec fn
-/// bodies, etc. After substitution, strip type-params from `generics.params`
-/// and `where` clauses so the post-subst item is monomorphic.
+/// Substitutes everywhere, then strips the bound params so the item is monomorphic.
 pub fn substitute_item(item: &mut Item, subst: &Subst) {
     if subst.is_empty() {
         return;
@@ -354,20 +289,15 @@ pub fn substitute_item(item: &mut Item, subst: &Subst) {
     impl<'a> VisitMut for R<'a> {
         fn visit_type_mut(&mut self, t: &mut Type) {
             substitute_type(t, self.subst);
-            // Don't recurse — substitute_type already walks the subtree.
+            // substitute_type already walks the subtree
         }
         fn visit_expr_path_mut(&mut self, p: &mut ExprPath) {
-            // Substitute inside generic args of expression paths
-            // (e.g. `Vec::<V>::new()`).
             for seg in p.path.segments.iter_mut() {
                 if let PathArguments::AngleBracketed(ab) = &mut seg.arguments {
                     for arg in ab.args.iter_mut() {
                         match arg {
                             GenericArgument::Type(t) => {
-                                // A bare const-param ident in turbofish
-                                // position (`orig::<T, N>`) parses as a
-                                // Type — if it matches a const binding,
-                                // rewrite the whole argument to Const.
+                                // A const-param ident in turbofish parses as a Type; rewrite it to Const.
                                 let const_replacement = match &t {
                                     Type::Path(tp)
                                         if tp.qself.is_none()
@@ -405,9 +335,6 @@ pub fn substitute_item(item: &mut Item, subst: &Subst) {
     strip_substituted_generics(item, subst);
 }
 
-/// Remove substituted type-params from an item's generics list and prune any
-/// `where` clauses that reference only substituted params. Conservative:
-/// leaves untouched anything we don't fully understand.
 pub fn strip_substituted_generics(item: &mut Item, subst: &Subst) {
     let generics: Option<&mut Generics> = match item {
         Item::Struct(s) => Some(&mut s.generics),
@@ -417,7 +344,6 @@ pub fn strip_substituted_generics(item: &mut Item, subst: &Subst) {
         _ => None,
     };
     if let Some(g) = generics {
-        // Remove substituted type AND const params.
         let keep = |p: &GenericParam| -> bool {
             match p {
                 GenericParam::Type(tp) => !subst.map.contains_key(&tp.ident.to_string()),
@@ -432,10 +358,7 @@ pub fn strip_substituted_generics(item: &mut Item, subst: &Subst) {
             g.lt_token = None;
             g.gt_token = None;
         }
-        // Drop the whole where-clause if all bounded types have been
-        // substituted away. (Attempting to selectively keep bounds whose
-        // types reference unsubstituted params is fragile; rustc will catch
-        // any leftover bound that no longer makes sense.)
+        // Selective bound pruning is fragile; rustc catches leftovers.
         if let Some(wc) = &mut g.where_clause {
             let preds: verus_syn::punctuated::Punctuated<_, _> = wc
                 .predicates
@@ -457,7 +380,6 @@ pub fn strip_substituted_generics(item: &mut Item, subst: &Subst) {
             g.where_clause = None;
         }
     }
-    // For impls, also substitute the Self type and trait_ args.
     if let Item::Impl(im) = item {
         substitute_type(&mut im.self_ty, subst);
         if let Some((_, path, _)) = &mut im.trait_ {
@@ -471,8 +393,6 @@ pub fn strip_substituted_generics(item: &mut Item, subst: &Subst) {
                 }
             }
         }
-        // And substitute inside each impl-fn's signature/body — covered by
-        // the generic visitor above, but be explicit about clauses too.
         for ii in &mut im.items {
             if let ImplItem::Fn(f) = ii {
                 substitute_signature(&mut f.sig, subst);
@@ -488,7 +408,6 @@ pub fn substitute_signature(sig: &mut verus_syn::Signature, subst: &Subst) {
     if subst.is_empty() {
         return;
     }
-    // Substitute inside spec.requires / spec.ensures / spec.recommends / etc.
     if let Some(req) = &mut sig.spec.requires {
         for e in req.exprs.exprs.iter_mut() {
             substitute_expr_types(e, subst);
@@ -510,10 +429,7 @@ pub fn substitute_expr_types(expr: &mut Expr, subst: &Subst) {
             substitute_type(t, self.subst);
         }
         fn visit_expr_mut(&mut self, e: &mut Expr) {
-            // Substitute const-generic name expressions wherever they appear
-            // (e.g. `i < N` in a `requires` clause where `N` was bound to
-            // `4` by `#[vcheck(N = 4)]`). Recurse first so substitution happens
-            // bottom-up and we don't re-visit the replacement.
+            // Recurse first so the replacement is not revisited.
             verus_syn::visit_mut::visit_expr_mut(self, e);
             substitute_const_expr(e, self.subst);
         }
@@ -521,8 +437,6 @@ pub fn substitute_expr_types(expr: &mut Expr, subst: &Subst) {
     R { subst }.visit_expr_mut(expr);
 }
 
-/// True if every `TypePath` head ident in `ty` is a substituted param. Used to
-/// decide whether to drop a `where` predicate after substitution.
 pub fn type_is_fully_substituted(ty: &Type, subst: &Subst) -> bool {
     if let Type::Path(tp) = ty {
         if tp.qself.is_none() && tp.path.segments.len() == 1 {
@@ -533,22 +447,14 @@ pub fn type_is_fully_substituted(ty: &Type, subst: &Subst) -> bool {
     false
 }
 
-/// Resolve a single `Type` argument under the active substitution, ignoring
-/// unbound names (they pass through unchanged).
 pub fn resolve_type_under(ty: &Type, subst: &Subst) -> Type {
     let mut copy = ty.clone();
     substitute_type(&mut copy, subst);
     copy
 }
 
-/// Suggest a default concrete type for an unbound type parameter, used in
-/// the diagnostic that fires when a `#[vcheck]` is missing an instantiation. A
-/// best-effort guess based on common bounds; rustc will provide a better
-/// error if our guess fails to satisfy a more specific bound.
+/// Best-effort guess for the missing-instantiation diagnostic; rustc reports bound mismatches.
 pub fn suggest_default_type(_param: &Ident, bounds: &[String]) -> Type {
-    // Return a token-parseable Type for `u32`, the safe default that
-    // satisfies most common numeric / Copy / Eq / Hash / Debug bounds we
-    // see in vstd-style spec code.
     let _ = bounds;
     verus_syn::parse_quote!(u32)
 }

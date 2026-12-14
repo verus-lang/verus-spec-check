@@ -1,63 +1,15 @@
-//! Side-profile orchestration for EXTERNAL `#[vcheck_cov_fuzz]` targets
-//! (`assume_specification` wrappers).
-//!
-//! An assume_specification target's implementation lives outside the
-//! crate (a dependency crate, or std/core), where the source-level
-//! instrumenter can't reach. Coverage for those targets comes from a
-//! *side profile* instead:
-//!
-//!  1. Rebuild the crate's test binary with `-C instrument-coverage`
-//!     into a dedicated scratch target dir (cached across runs; the
-//!     RUSTFLAGS change must not thrash the primary target dir).
-//!  2. Run ONLY the `__vcheck_covext_replay_*` tests from that binary:
-//!     each replays the spec-ENGAGED input genomes its target's
-//!     engagement-guided recorder saved in step 0 (run in THIS
-//!     uninstrumented process — see `VcheckCovFuzzExternal::recorder`),
-//!     collecting `.profraw` files that reflect exactly the inputs the
-//!     spec speaks about.
-//!  3. `llvm-profdata merge`, then `llvm-cov export` (JSON) filtered to
-//!     the wrapped paths; match instantiations by demangled name and
-//!     aggregate region/branch counts per target.
-//!
-//! Tiering: the user's default toolchain instruments every crate cargo
-//! *compiles from source* — dependency crates work out of the box.
-//! std/core are precompiled, so targets whose records don't appear in
-//! the tier-1 profile escalate to a `-Z build-std` rebuild when a
-//! nightly toolchain with `rust-src` is available (which also enables
-//! true branch counts via `-Z coverage-options=branch`); otherwise the
-//! target reports as unavailable with install instructions.
-//!
-//! Guards and knobs:
-//!  - `VERUS_SPEC_CHECK_COV_FUZZ_EXT_INNER` — re-entrancy guard: the side
-//!    build's binary contains this same report test, so orchestration
-//!    is disabled inside it.
-//!  - `VERUS_SPEC_CHECK_COV_FUZZ_EXT=0` — disable orchestration entirely
-//!    (external rows report "disabled").
-//!
-//! Everything here degrades to an explanatory message rather than a
-//! panic: the report test fails only when a `threshold` was set on a
-//! target that couldn't be measured (a requested gate must not
-//! vacuously pass).
+//! Measures external (`assume_specification`) targets by replaying engaged genomes in an instrumented side build and reading llvm-cov.
+//! Never panics: failures become explanatory reasons; only a threshold on an unmeasured target fails.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
-// libtest runs report tests in parallel threads inside one process. Each
-// report launches Cargo, writes replay genomes, and creates/merges LLVM
-// profiles under process-scoped scratch paths. Letting those report threads
-// orchestrate simultaneously makes them share the same PID-keyed paths and
-// race (deleted binaries, corrupt/missing profdata, and concurrent Cargo
-// builds exhausting process resources). Cross-process runs already have
-// distinct PIDs; this lock serializes the report threads within one process.
+// Report threads in one process share PID-keyed scratch paths and would race.
 static EXTERNAL_MEASUREMENT_LOCK: Mutex<()> = Mutex::new(());
 
-// An outer test binary is immutable for its lifetime, so every report in that
-// process can reuse the same instrumented side-test binary for a given
-// crate/tier/flag set. Profiles and genomes remain per report. Without this
-// cache, dozens of report tests each invoke Cargo (and nightly build-std) just
-// to rediscover an identical executable.
+// Sources are fixed for the process lifetime, so reports reuse one side binary per key.
 static SIDE_BINARY_CACHE: OnceLock<Mutex<BTreeMap<String, PathBuf>>> = OnceLock::new();
 
 fn side_binary_cache() -> &'static Mutex<BTreeMap<String, PathBuf>> {
@@ -66,40 +18,28 @@ fn side_binary_cache() -> &'static Mutex<BTreeMap<String, PathBuf>> {
 
 use crate::cov_fuzz::VcheckCovFuzzExternal;
 
-/// Result of side-profile measurement for one external target.
 pub(crate) enum ExtResult {
     Measured(ExtMeasurement),
-    /// The MIR manifest resolved the target to a def with ZERO branch
-    /// terminators in `optimized_mir`: there is nothing for branch
-    /// coverage to measure. Explicit N/A — passes strict mode (unlike
-    /// `Unavailable`), but can never satisfy a branch threshold.
+    /// Zero MIR branch arms: passes strict mode but never satisfies a branch threshold.
     Branchless {
-        /// The resolved compiler def-path, printed as evidence.
         def_path: String,
-        /// Advisory strengthening observations remain meaningful even when
-        /// the implementation has no branch denominator.
         probes: Vec<crate::cov_fuzz::CovFuzzProbeResult>,
     },
-    /// Not measured; the string explains why / what to install.
+    /// The string explains why, or what to install.
     Unavailable(String),
 }
 
-/// Exact kind of coverage evidence. Proxy kinds are never accepted by a
-/// branch threshold.
+/// Proxy kinds are never accepted by a branch threshold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExtEvidenceKind {
-    /// Every MIR branch arm of the target (per the covdriver manifest)
-    /// mapped to its own llvm-cov counter, and witnessing read those
-    /// counters per arm. The authoritative arm denominator — covers
-    /// `match`-based bodies llvm branch records never see.
+    /// Authoritative: every MIR arm read through its own counter, including `match` arms llvm branches miss.
     MirArmsWitnessed,
-    /// llvm's own branch records (`if`/`&&`/`||` syntax only).
+    /// llvm branch records (`if`/`&&`/`||` only).
     BranchArms,
     RegionsProxy,
     LinesProxy,
 }
 
-/// Which llvm-cov extraction interface produced this measurement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExtExtractionBackend {
     Export,
@@ -127,7 +67,6 @@ pub(crate) enum ExtClauseResult {
     },
 }
 
-/// Coverage of one external function from one isolated replay profile.
 #[derive(Clone)]
 pub(crate) struct ExtMeasurement {
     pub regions_total: u32,
@@ -137,27 +76,15 @@ pub(crate) struct ExtMeasurement {
     pub instantiations: u32,
     pub tier: &'static str,
     pub evidence: ExtEvidenceKind,
-    /// Whether structured JSON export or the text `show` fallback supplied
-    /// the counters used by this row.
     pub backend: ExtExtractionBackend,
-    /// Why only line/region reachability could be reported. Present only
-    /// for proxy evidence; branch evidence and confirmed branchless targets
-    /// leave this unset.
+    /// Set only for proxy evidence.
     pub line_only_reason: Option<String>,
     pub unreached: Vec<(String, u32)>,
-    /// Why arm witnessing was NOT applied despite the manifest knowing
-    /// this target's arms (an anchor mapped to no region, ...). Printed
-    /// so a proxy row explains itself. `None` when witnessing succeeded
-    /// or was never applicable.
+    /// Why witnessing was skipped despite known MIR arms, so a proxy row explains itself.
     pub arm_witness_note: Option<String>,
-    /// The MIR manifest's arm denominator for this target, when it
-    /// resolved with branches — printed next to non-witnessed evidence
-    /// so every row carries the authoritative arm count.
     pub mir_arms: Option<u64>,
-    /// Per-ensures-clause isolated profiles. Empty on nested clause
-    /// measurements and while extracting the aggregate profile.
+    /// Empty on nested clause measurements and while extracting the aggregate.
     pub clauses: Vec<ExtClauseResult>,
-    /// Advisory strengthening observations recorded by the outer harness.
     pub probes: Vec<crate::cov_fuzz::CovFuzzProbeResult>,
 }
 
@@ -184,8 +111,7 @@ impl ExtMeasurement {
     }
 }
 
-/// Whether orchestration is disabled for this process (inner side-run,
-/// explicit opt-out, or Miri).
+/// The side binary contains this same report test, so the inner run must not recurse.
 fn orchestration_disabled() -> Option<String> {
     if std::env::var_os("VERUS_SPEC_CHECK_COV_FUZZ_EXT_INNER").is_some() {
         return Some("inner side-profile run".to_string());
@@ -205,13 +131,7 @@ struct RecordedTarget<'a> {
     recording: crate::cov_fuzz::CovExtRecording,
 }
 
-/// Whether `VERUS_SPEC_CHECK_COVEXT_STABLE_PROXY=1` asks for a stable-toolchain
-/// region-proxy pass over every target BEFORE the nightly tiers (the
-/// historical default). Off by default: the stable tier cannot produce
-/// branch evidence, so running it first costs a full instrumented build
-/// and one replay per target for measurements that are usually
-/// superseded anyway. It remains the automatic fallback when no nightly
-/// toolchain is available.
+/// Off by default: the stable tier yields no branch evidence and is usually superseded.
 fn stable_proxy_requested() -> bool {
     match std::env::var("VERUS_SPEC_CHECK_COVEXT_STABLE_PROXY") {
         Ok(v) => !v.is_empty() && v != "0",
@@ -219,23 +139,9 @@ fn stable_proxy_requested() -> bool {
     }
 }
 
-/// Route a target directly to the `-Z build-std` tier when its wrapped
-/// path can only live in `core`/`alloc`/`std` — primitives, slices/str,
-/// std containers, or an explicit std crate root. The nightly
-/// dependencies tier compiles only the crate's own dependency graph, so
-/// probing it first for a std target wastes a full replay cycle per
-/// target (the exact pattern the vstd audit showed: every std target
-/// escalated through two tiers before build-std matched or failed).
-///
-/// Misclassification is safe in both directions: a std target classified
-/// as a dependency escalates to build-std exactly as before, and a
-/// dependency target classified as std still resolves in the build-std
-/// profile (build-std instruments the dependency graph too) — it just
-/// pays the more expensive tier.
+/// Skips the dependency tier for std targets; misclassification only costs time, never correctness.
 fn target_is_std_origin(target_path: &str) -> bool {
     let p = target_path.trim();
-    // Qualified-self forms: `<[T]>::first`, `<i8 as Clone>::clone`,
-    // `<Vec<T,A> as core::ops::Deref>::deref`.
     let head = match p.strip_prefix('<') {
         Some(rest) => {
             let end = rest
@@ -245,7 +151,6 @@ fn target_is_std_origin(target_path: &str) -> bool {
         }
         None => p,
     };
-    // Slices, arrays, tuples, references, raw pointers: core types.
     if head.starts_with('[')
         || head.starts_with('(')
         || head.starts_with('&')
@@ -318,18 +223,7 @@ fn target_is_std_origin(target_path: &str) -> bool {
     )
 }
 
-/// Measure every external target. Builds each instrumentation tier once
-/// (lazily — a tier that no target routes to is never built), executing
-/// one aggregate profile per target plus one isolated profile per
-/// ensures clause.
-///
-/// Tier routing:
-///  - std/core/alloc-origin targets go DIRECTLY to nightly build-std;
-///  - dependency-crate targets try nightly dependency instrumentation
-///    first and escalate to build-std only on no-match;
-///  - the stable region proxy runs only when no nightly toolchain is
-///    available (automatic fallback) or when explicitly requested via
-///    `VERUS_SPEC_CHECK_COVEXT_STABLE_PROXY=1`.
+/// Tiers are built lazily: std targets go to build-std, dependencies escalate to it on no-match, stable is the no-nightly fallback.
 pub(crate) fn measure_external_targets(
     crate_dir: &str,
     targets: &[(&'static str, &VcheckCovFuzzExternal)],
@@ -385,15 +279,11 @@ pub(crate) fn measure_external_targets(
         return out;
     }
 
-    // Nightly toolchain probe up front: routing depends on it.
     let nightly_pair = nightly_toolchain_available()
         .and_then(|nightly| nightly.llvm_tools(&tools).map(|nt| (nightly, nt)));
     let (nightly, nightly_tools) = match nightly_pair {
         Ok(pair) => pair,
         Err(nightly_why) => {
-            // No nightly: the stable region proxy is the only evidence
-            // available. Same fallback as before, reached without first
-            // paying for it when nightly exists.
             let stable = match prepare_side_binary(crate_dir, &tools, Tier::Stable, None) {
                 Ok(side) => side,
                 Err(why) => {
@@ -404,7 +294,7 @@ pub(crate) fn measure_external_targets(
                 }
             };
             for target in &recorded {
-                // No nightly toolchain ⇒ no MIR manifest ⇒ no arm anchors.
+                // No nightly means no MIR manifest, so no arm anchors.
                 match measure_recorded_target(crate_dir, &tools, &stable, target, None) {
                     Ok(Some(measurement)) => {
                         out.insert(target.target_id, ExtResult::Measured(measurement));
@@ -424,12 +314,7 @@ pub(crate) fn measure_external_targets(
         }
     };
 
-    // MIR-manifest resolutions for every target in this group, computed
-    // ONCE up front: arm anchors feed [`witness_arms`] during
-    // extraction, and the branchless / lost-records classification
-    // reuses the same map after measurement. Needles are unioned across
-    // the WHOLE registry so every report run in this binary shares one
-    // cached manifest pass regardless of which module's report runs.
+    // Needles span the whole registry so every report in this binary shares one cached manifest.
     let (resolutions, mir_err): (
         BTreeMap<usize, crate::cov_mir::MirResolution>,
         Option<String>,
@@ -468,15 +353,10 @@ pub(crate) fn measure_external_targets(
             Err(why) => (BTreeMap::new(), Some(why)),
         }
     };
-    // The full resolution travels into extraction: complete anchor sets
-    // drive arm witnessing, incomplete ones still annotate the row with
-    // the MIR arm denominator (and the reason witnessing was skipped).
     let arm_spans_for =
         |index: usize| -> Option<&crate::cov_mir::MirResolution> { resolutions.get(&index) };
 
-    // Optional stable-proxy prelude (diagnostic; historical default).
-    // Proxy measurements are kept only as fallbacks for targets whose
-    // nightly tiers later fail to build.
+    // Proxy results are kept only as fallbacks if nightly tiers fail to build.
     let mut stable_fallbacks: BTreeMap<usize, ExtMeasurement> = BTreeMap::new();
     if stable_proxy_requested() {
         if let Ok(stable) = prepare_side_binary(crate_dir, &tools, Tier::Stable, None) {
@@ -500,11 +380,7 @@ pub(crate) fn measure_external_targets(
         }
     }
 
-    // The MIR inventory is authoritative about whether a branch denominator
-    // exists. Classify branchless targets before routing to LLVM tiers, even
-    // when a stable line/region proxy happened to match; otherwise identity
-    // implementations such as primitive Clone appear as misleading 0/N rows.
-    // A manifest-free run cannot reach this point, so this never guesses.
+    // MIR decides branchlessness first, else trivial impls like Clone show misleading 0/N proxy rows.
     for (index, target) in recorded.iter().enumerate() {
         if let Some(crate::cov_mir::MirResolution::Branchless { def_path }) =
             resolutions.get(&index)
@@ -520,12 +396,11 @@ pub(crate) fn measure_external_targets(
         }
     }
 
-    // Route: std-origin targets skip the dependency tier entirely.
     let mut dep_first: Vec<usize> = Vec::new();
     let mut build_std: Vec<usize> = Vec::new();
     for (index, target) in recorded.iter().enumerate() {
         if out.contains_key(target.target_id) {
-            continue; // already final (stable BranchArms — never in practice)
+            continue; // already final (stable BranchArms, never in practice)
         }
         if target_is_std_origin(target.external.target_path) {
             build_std.push(index);
@@ -534,7 +409,6 @@ pub(crate) fn measure_external_targets(
         }
     }
 
-    // Nightly dependency tier (branch instrumentation, no build-std).
     if !dep_first.is_empty() {
         match prepare_side_binary(
             crate_dir,
@@ -564,8 +438,7 @@ pub(crate) fn measure_external_targets(
                         }
                         Ok(None) => build_std.push(index),
                         Err(why) => {
-                            // A failed replay invalidates this target; never
-                            // accept a partial profile.
+                            // Never accept a partial profile.
                             out.insert(target.target_id, ExtResult::Unavailable(why));
                         }
                     }
@@ -586,7 +459,6 @@ pub(crate) fn measure_external_targets(
         return out;
     }
 
-    // Nightly build-std tier (std/core targets and dependency escalations).
     if let Err(why) = require_nightly_rust_src(&nightly) {
         for index in build_std {
             let result = stable_fallbacks
@@ -618,10 +490,7 @@ pub(crate) fn measure_external_targets(
 
     let mut no_records: Vec<usize> = Vec::new();
     let std_total = build_std.len();
-    // Rescue budget: each rescue compiles a selected side binary (cheap
-    // after the first — build-std artifacts are shared; only the target
-    // crate itself recompiles) and replays one target. Bounded so a
-    // pathological module cannot rebuild indefinitely.
+    // Bounded so a pathological module cannot rebuild indefinitely.
     let mut rescue_budget = rescue_limit();
     for (position, index) in build_std.into_iter().enumerate() {
         let target = &recorded[index];
@@ -638,10 +507,7 @@ pub(crate) fn measure_external_targets(
             arm_spans_for(index),
         ) {
             Ok(Some(measurement)) => {
-                // Rescue pass: a Show-backend measurement that could not
-                // witness its known MIR arms may succeed against a
-                // SELECTED side binary whose small coverage map lets
-                // `llvm-cov export` run (region-level witnessing).
+                // A selected binary's small coverage map lets `llvm-cov export` run where the full one crashed.
                 let measurement = if rescue_budget > 0 && rescue_could_improve(&measurement) {
                     rescue_budget -= 1;
                     progress(&format!(
@@ -677,8 +543,7 @@ pub(crate) fn measure_external_targets(
                         {
                             rescued
                         }
-                        // Rescue that does not improve evidence (or fails)
-                        // keeps the original measurement — never worse.
+                        // Rescue never makes evidence worse.
                         _ => measurement,
                     }
                 } else {
@@ -702,13 +567,7 @@ pub(crate) fn measure_external_targets(
         }
     }
 
-    // llvm-cov found no function records for these targets. The MIR
-    // manifest (pre-codegen def-paths, where inlining cannot have
-    // erased the function — resolved up front) tells apart:
-    //  - BRANCHLESS targets — nothing to measure, explicit N/A;
-    //  - targets whose arms exist but whose records the LLVM tier lost —
-    //    still fail-closed unavailable, now with the honest reason;
-    //  - targets the manifest cannot resolve — fail-closed, precise.
+    // MIR def-paths predate inlining, so they explain missing llvm records; still fail-closed.
     for index in no_records {
         let target = &recorded[index];
         let path = target.external.target_path;
@@ -755,36 +614,23 @@ pub(crate) fn measure_external_targets(
     out
 }
 
-/// Maximum rescue-shard attempts per report run. Each attempt rebuilds
-/// the target crate (build-std dependencies stay cached) and replays one
-/// target's profiles. `VERUS_SPEC_CHECK_COVEXT_RESCUE=0` disables rescue.
+/// Max rescue-shard rebuilds per report run.
 fn rescue_limit() -> u32 {
     match std::env::var("VERUS_SPEC_CHECK_COVEXT_RESCUE") {
         Ok(v) if v == "0" => 0,
         Ok(v) => v.parse().unwrap_or(0),
-        // LLVM 22.1.6 crashes even for selected rescue objects with an
-        // empty profile, so rescue is opt-in until that upstream defect
-        // is fixed. 
+        // Opt-in: LLVM 22.1.6 crashes on rescue objects with an empty profile.
         Err(_) => 0,
     }
 }
 
-/// Whether a selected-export rescue could produce strictly better
-/// evidence: the measurement came from the `show` fallback (export
-/// crashed on the all-target coverage map), it is not already
-/// arm-witnessed, and the MIR manifest knows a nonzero arm denominator
-/// for the target (so export's region records have something to witness).
 fn rescue_could_improve(m: &ExtMeasurement) -> bool {
     m.backend == ExtExtractionBackend::Show
         && m.evidence != ExtEvidenceKind::MirArmsWitnessed
         && m.mir_arms.is_some_and(|arms| arms > 0)
 }
 
-/// Remove one replay's isolated run directory (genomes, raw profiles,
-/// merged profdata) once its evidence has been extracted. Replay dirs
-/// are pure intermediates; keeping them accumulated gigabytes across a
-/// repository audit (hundreds of `vcheck-run-*` dirs) for no evidentiary
-/// value — the extracted `ExtMeasurement` is the record.
+/// Replay dirs are pure intermediates that otherwise pile up gigabytes across an audit.
 fn cleanup_replay_dir(profile: &Profile) {
     if matches!(
         std::env::var("VERUS_SPEC_CHECK_COVEXT_KEEP_PROFILES"),
@@ -844,10 +690,7 @@ fn measure_recorded_target(
             .samples
             .iter()
             .filter(|sample| sample.engaged_clauses.contains(clause))
-            // A sample may engage several clauses. Retaining it for a rarer
-            // clause can therefore make it appear in more than one clause's
-            // exact mask after another clause has filled. Enforce the quota
-            // at replay selection without discarding that exact identity.
+            // Multi-clause samples can exceed a clause's quota, so enforce it here.
             .take(crate::cov_fuzz::covext_samples_per_clause_from_env())
             .map(|sample| sample.genome.clone())
             .collect();
@@ -857,13 +700,7 @@ fn measure_recorded_target(
                 .push(ExtClauseResult::NoSamples { clause });
             continue;
         }
-        // A clause engaged by EVERY retained sample replays the exact
-        // aggregate set — its isolated profile is byte-identical to the
-        // aggregate one, so reuse the aggregate measurement instead of
-        // paying another subprocess replay + profile merge + llvm-cov
-        // export. For single-clause targets (most of vstd) this halves
-        // the external measurement cost; isolation is preserved because
-        // the identical-input-set profile IS the isolated profile.
+        // Same input set as the aggregate means an identical profile, so reuse it.
         if genomes.len() == aggregate.len() {
             let mut clause_measurement = measurement.clone();
             clause_measurement.clauses = Vec::new();
@@ -912,19 +749,12 @@ fn measure_recorded_target(
     Ok(Some(measurement))
 }
 
-// ---------------------------------------------------------------------------
-// Toolchain probing
-// ---------------------------------------------------------------------------
-
 struct LlvmTools {
     profdata: PathBuf,
     cov: PathBuf,
     host: String,
 }
 
-/// `llvm-profdata` + `llvm-cov` from a toolchain sysroot's rustlib bin
-/// (where rustup's `llvm-tools` component puts them), or `None` if the
-/// component isn't installed there.
 fn llvm_tools_in_sysroot(sysroot: &Path, host: &str) -> Option<(PathBuf, PathBuf)> {
     let bin = sysroot.join("lib/rustlib").join(host).join("bin");
     let profdata = bin.join("llvm-profdata");
@@ -932,12 +762,7 @@ fn llvm_tools_in_sysroot(sysroot: &Path, host: &str) -> Option<(PathBuf, PathBuf
     (profdata.is_file() && cov.is_file()).then_some((profdata, cov))
 }
 
-/// Tools for the STABLE tier: the active toolchain's own llvm-tools.
-/// The .profraw format is version-locked to the LLVM that emitted it
-/// ("raw profile format version = N; expected version = M" on
-/// mismatch), so the tools MUST come from the same toolchain that
-/// builds the instrumented binary — which for this tier is the active
-/// one.
+/// `.profraw` is version-locked to its LLVM, so tools must match the toolchain that built the binary.
 fn llvm_tools() -> Result<LlvmTools, String> {
     let sysroot = capture_ok("rustc", &["--print", "sysroot"])?;
     let sysroot = sysroot.trim();
@@ -949,13 +774,7 @@ fn llvm_tools() -> Result<LlvmTools, String> {
             host,
         });
     }
-    // PATH fallback: non-rustup toolchains (nixpkgs rustc, distro
-    // packages) don't ship llvm-tools in the sysroot's rustlib bin —
-    // the tools come from an LLVM package on PATH instead (the repo's
-    // flake provides rustc's own LLVM, so the profraw format matches).
-    // The sysroot location stays preferred when both exist: rustup's
-    // component is exactly the toolchain's LLVM, while a PATH llvm-cov
-    // could be anything.
+    // Non-rustup toolchains (nix, distros) ship llvm-tools on PATH; sysroot stays preferred as exactly matched.
     if let (Some(profdata), Some(cov)) = (which("llvm-profdata"), which("llvm-cov")) {
         return Ok(LlvmTools {
             profdata,
@@ -972,8 +791,6 @@ fn llvm_tools() -> Result<LlvmTools, String> {
     )
 }
 
-/// Minimal PATH lookup (no external dep): first `dir/<name>` in `$PATH`
-/// that exists and is a file.
 fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -989,10 +806,7 @@ fn rustc_host(rustc: &str) -> Result<String, String> {
         .ok_or_else(|| "could not determine host triple from `rustc -vV`".to_string())
 }
 
-/// LLVM major version from `rustc -vV` output ("LLVM version: 20.1.6").
-/// `None` when the line is missing or unparseable (be permissive: a
-/// probe failure should not block measurement — an actual mismatch
-/// still surfaces at merge time with the format-version hint).
+/// Permissive: a real mismatch still surfaces at merge time.
 fn llvm_major_from_vv(vv_output: &str) -> Option<u32> {
     let ver = vv_output
         .lines()
@@ -1000,8 +814,6 @@ fn llvm_major_from_vv(vv_output: &str) -> Option<u32> {
     ver.trim().split('.').next()?.parse().ok()
 }
 
-/// LLVM major version of an llvm tool binary, via `--version`
-/// ("... LLVM version 20.1.6 ...").
 fn llvm_major_of_tool(tool: &Path) -> Option<u32> {
     let out = Command::new(tool).arg("--version").output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -1014,24 +826,14 @@ fn llvm_major_of_tool(tool: &Path) -> Option<u32> {
         .ok()
 }
 
-/// How to invoke a tool from the nightly toolchain. The `+nightly`
-/// selector is a rustup-shim feature: it only works when PATH's
-/// rustc/cargo ARE rustup's shims. In environments where another
-/// toolchain shadows them (nix dev shells, distro packages), the
-/// selector is passed through to the real compiler — which rejects it
-/// as an input file — so the orchestrator falls back to invoking
-/// rustup explicitly (`rustup run nightly <tool>`), which works
-/// regardless of what's first on PATH.
+/// `+nightly` only works through rustup shims; `rustup run` covers shadowed PATHs (nix, distros).
 #[derive(Clone, Copy, Debug)]
 enum NightlySelector {
-    /// PATH tools are rustup shims: `<tool> +nightly ...`.
     PlusArg,
-    /// Explicit: `rustup run nightly <tool> ...`.
     RustupRun,
 }
 
 impl NightlySelector {
-    /// A `Command` invoking `tool` from the nightly toolchain.
     fn command(self, tool: &str) -> Command {
         match self {
             NightlySelector::PlusArg => {
@@ -1048,12 +850,7 @@ impl NightlySelector {
     }
 }
 
-/// A validated route to the nightly toolchain: how to spawn its cargo,
-/// and the toolchain's own rustc binary. The rustc path is pinned via
-/// the `RUSTC` env on the side build because cargo otherwise resolves
-/// `rustc` from PATH — and in a shadowed-PATH environment (nix dev
-/// shell) that is a stable non-rustup compiler which rejects the `-Z`
-/// instrumentation flags.
+/// `rustc` is pinned via `RUSTC` since PATH may hold a stable compiler that rejects `-Z` flags.
 struct NightlyToolchain {
     selector: NightlySelector,
     rustc: PathBuf,
@@ -1061,18 +858,7 @@ struct NightlyToolchain {
 }
 
 impl NightlyToolchain {
-    /// Tools for the NIGHTLY tier. `.profraw` files are format-version-
-    /// locked to the LLVM that emitted them, and nightly's LLVM is often
-    /// newer than stable's — merging nightly-tier profraws with stable's
-    /// llvm-profdata fails with "raw profile format version = N;
-    /// expected version = M". Resolution order:
-    ///
-    ///  1. The nightly toolchain's OWN llvm-tools component (always
-    ///     version-correct).
-    ///  2. The active-tier tools, but only when nightly rustc's LLVM
-    ///     major verifiably matches theirs (the common case when stable
-    ///     and nightly track the same LLVM release).
-    ///  3. Otherwise fail with the component-install hint.
+    /// Nightly's own llvm-tools, else active tools only if the LLVM major matches (profraw is version-locked).
     fn llvm_tools(&self, active: &LlvmTools) -> Result<LlvmTools, String> {
         if let Some((profdata, cov)) = llvm_tools_in_sysroot(&self.sysroot, &active.host) {
             return Ok(LlvmTools {
@@ -1091,22 +877,12 @@ impl NightlyToolchain {
             .and_then(|o| llvm_major_from_vv(&String::from_utf8_lossy(&o.stdout)));
         let tool_major = llvm_major_of_tool(&active.profdata);
         match (nightly_major, tool_major) {
-            // Verified same LLVM major: the active tools can read
-            // nightly's profraws.
             (Some(n), Some(t)) if n == t => Ok(LlvmTools {
                 profdata: active.profdata.clone(),
                 cov: active.cov.clone(),
                 host: active.host.clone(),
             }),
-            // Verified mismatch: the active tools would reject nightly's
-            // profiles ("raw profile format version" error). The missing
-            // piece is rustup's llvm-tools component on the nightly
-            // toolchain — small, additive, and this orchestration is
-            // already building on the user's behalf — so install it
-            // rather than asking the user to. (Nightly is reachable via
-            // rustup by construction: both probe selectors go through
-            // it.) Falls back to an actionable error if the install
-            // fails (offline, etc.).
+            // Auto-install is small and additive; nightly is reachable via rustup by construction.
             (Some(n), Some(t)) if n != t => {
                 progress(&format!(
                     "verus_spec_check cov_fuzz: nightly rustc uses LLVM {n} but the \
@@ -1137,9 +913,7 @@ impl NightlyToolchain {
                      `rustup component add llvm-tools --toolchain nightly`"
                 ))
             }
-            // Probe inconclusive: proceed with the active tools; a real
-            // mismatch still fails at merge time with the format-version
-            // hint.
+            // Inconclusive: a real mismatch still fails at merge time.
             _ => Ok(LlvmTools {
                 profdata: active.profdata.clone(),
                 cov: active.cov.clone(),
@@ -1149,10 +923,7 @@ impl NightlyToolchain {
     }
 }
 
-/// Probe for a usable nightly toolchain, returning the invocation style that
-/// reached it plus its rustc binary. This tier does not require rust-src:
-/// ordinary dependency crates can emit true branch records without rebuilding
-/// the standard library.
+/// Does not require rust-src; only the build-std tier does.
 fn nightly_toolchain_available() -> Result<NightlyToolchain, String> {
     const HOW: &str = "dependency branch coverage needs a nightly toolchain: \
                        `rustup toolchain install nightly`";
@@ -1188,8 +959,6 @@ fn nightly_toolchain_available() -> Result<NightlyToolchain, String> {
     })
 }
 
-/// The build-std escalation is reserved for std/core targets and additionally
-/// requires nightly's rust-src component.
 fn require_nightly_rust_src(nightly: &NightlyToolchain) -> Result<(), String> {
     let src = nightly.sysroot.join("lib/rustlib/src/rust/library");
     if src.exists() {
@@ -1201,17 +970,11 @@ fn require_nightly_rust_src(nightly: &NightlyToolchain) -> Result<(), String> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Side build + profile collection
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tier {
-    /// Active toolchain, `-C instrument-coverage`: compatibility proxy.
+    /// Region proxy only; no branch evidence.
     Stable,
-    /// Nightly branch instrumentation for ordinary dependency crates.
     NightlyDependencies,
-    /// Nightly branch instrumentation plus `-Z build-std` for std/core.
     NightlyBuildStd,
 }
 
@@ -1249,14 +1012,7 @@ impl Tier {
     }
 }
 
-/// Rebuild the crate's lib test binary instrumented, run the wrapper
-/// harnesses, and merge the profile.
-/// Root under which side-build scratch dirs and genome dirs live: the
-/// user's target root (so one cache serves repeated runs). A relative
-/// CARGO_TARGET_DIR is resolved against `crate_dir` — the same base the
-/// child cargo (spawned with that cwd) resolves it against — so the
-/// paths WE build (profdata, binary, genomes) and the paths cargo
-/// writes agree even when this process's cwd differs.
+/// Relative `CARGO_TARGET_DIR` resolves against `crate_dir`, matching the child cargo's cwd.
 fn scratch_base(crate_dir: &str) -> PathBuf {
     let base = std::env::var("CARGO_TARGET_DIR")
         .map(PathBuf::from)
@@ -1268,15 +1024,7 @@ fn scratch_base(crate_dir: &str) -> PathBuf {
     }
 }
 
-/// Read a previously written side-binary manifest and return its
-/// executable IF (a) `VERUS_SPEC_CHECK_COVEXT_REUSE_SIDE` explicitly opts into
-/// cross-process reuse, (b) the manifest was written for exactly this
-/// cache key (crate dir, tier, host, rustflags), and (c) the executable
-/// still exists. The manifest cannot detect source edits since the
-/// build — that is why reuse is opt-in rather than the default: a stale
-/// side binary would silently measure old code, which violates the
-/// fail-closed evidence rules. Without the env knob, cargo re-validates
-/// (a no-op rebuild when nothing changed).
+/// Opt-in only: the manifest cannot detect source edits, so a stale binary would measure old code.
 fn manifest_binary(manifest_path: &Path, cache_key: &str) -> Option<PathBuf> {
     let reuse = match std::env::var("VERUS_SPEC_CHECK_COVEXT_REUSE_SIDE") {
         Ok(v) => !v.is_empty() && v != "0",
@@ -1294,9 +1042,7 @@ fn manifest_binary(manifest_path: &Path, cache_key: &str) -> Option<PathBuf> {
     binary.is_file().then_some(binary)
 }
 
-/// Record which executable the side build produced for `cache_key`, so a
-/// later process can reuse it under `VERUS_SPEC_CHECK_COVEXT_REUSE_SIDE=1`.
-/// Best-effort: a write failure only costs the next process a rebuild.
+/// Best-effort: a write failure only costs a rebuild.
 fn write_manifest(manifest_path: &Path, cache_key: &str, binary: &Path) {
     let value = serde_json::json!({
         "cache_key": cache_key,
@@ -1314,11 +1060,7 @@ fn prepare_side_binary(
     prepare_side_binary_selected(crate_dir, tools, tier, nightly, None)
 }
 
-/// Like [`prepare_side_binary`], optionally restricted to a rescue selector
-/// list (comma-separated compile selectors). A selected build compiles every
-/// nonselected replay body to an early return, so its coverage map contains
-/// only the selected targets' monomorphizations — small enough for
-/// `llvm-cov export` where the all-target map SIGSEGVs LLVM.
+/// Selected builds keep the coverage map small enough for `llvm-cov export`, which SIGSEGVs on the full one.
 fn prepare_side_binary_selected(
     crate_dir: &str,
     tools: &LlvmTools,
@@ -1326,10 +1068,7 @@ fn prepare_side_binary_selected(
     nightly: Option<&NightlyToolchain>,
     rescue_selectors: Option<&str>,
 ) -> Result<SideBinary, String> {
-    // Scratch target dir: NOT the primary one (the RUSTFLAGS change
-    // would thrash its fingerprints). Rescue shards get their own
-    // selector-keyed scratch so they never overwrite the all-target
-    // binary or its manifest.
+    // Separate scratch so RUSTFLAGS do not thrash the primary cache; rescue shards never overwrite the full binary.
     let scratch = match rescue_selectors {
         None => scratch_base(crate_dir).join(tier.scratch_name()),
         Some(selectors) => scratch_base(crate_dir).join(format!(
@@ -1346,15 +1085,7 @@ fn prepare_side_binary_selected(
         scratch.display()
     ));
 
-    // Note: setting RUSTFLAGS replaces any `[build] rustflags` from
-    // .cargo/config.toml for this side build — acceptable for a
-    // measurement build.
-    //
-    // CARGO_ENCODED_RUSTFLAGS takes PRECEDENCE over RUSTFLAGS when both
-    // are set, so an inherited encoded value would silently drop the
-    // instrumentation flag (yielding an uninstrumented profile and a
-    // bogus "no records" escalation). Fold its contents into our flags
-    // and remove it from the child env below.
+    // CARGO_ENCODED_RUSTFLAGS overrides RUSTFLAGS, so fold it in and strip it from the child.
     let mut rustflags = match std::env::var("CARGO_ENCODED_RUSTFLAGS") {
         Ok(encoded) => encoded.split('\x1f').collect::<Vec<_>>().join(" "),
         Err(_) => std::env::var("RUSTFLAGS").unwrap_or_default(),
@@ -1364,14 +1095,7 @@ fn prepare_side_binary_selected(
         rustflags.push_str(" -Z coverage-options=branch");
     }
 
-    // Nightly side builds (dependency AND build-std tiers) route rustc
-    // through covdriver in no-MIR-inline mode when available: every
-    // caller crate then codegens its own instances of `#[inline]` fns,
-    // so their coverage records exist instead of being erased by MIR
-    // inlining — the root cause of the "no coverage records matched"
-    // class. Degrades to the plain build (records lost as before,
-    // MIR-manifest classification still applies) when covdriver cannot
-    // be built.
+    // No-MIR-inline keeps coverage records of `#[inline]` fns that MIR inlining would erase.
     let covdriver = if tier.uses_nightly() {
         let nightly = nightly.expect("nightly tier requires a probed toolchain");
         let mut nightly_cargo = |tool: &str| nightly.selector.command(tool);
@@ -1421,9 +1145,6 @@ fn prepare_side_binary_selected(
         ));
         binary
     } else if let Some(binary) = manifest_binary(&manifest_path, &cache_key) {
-        // Cross-process reuse, explicitly opted into: the manifest
-        // records which cache key the executable was built for, but NOT
-        // whether sources changed since — that is the caller's promise.
         progress(&format!(
             "verus_spec_check cov_fuzz: reusing instrumented side binary from manifest ({}; \
              VERUS_SPEC_CHECK_COVEXT_REUSE_SIDE)",
@@ -1440,30 +1161,18 @@ fn prepare_side_binary_selected(
              first run can take minutes",
             tier.label()
         ));
-        // Every tier passes an explicit `--target <host>`: with an explicit
-        // target, cargo applies RUSTFLAGS only to TARGET units, so host
-        // artifacts (proc macros, build scripts) stay uninstrumented —
-        // otherwise every rustc invocation that runs a proc macro would
-        // drop stray `default.profraw` files into the crate dir.
+        // Explicit `--target` keeps proc macros uninstrumented, else they drop stray `default.profraw` files.
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let mut cmd = match tier {
             Tier::Stable => {
                 let mut c = Command::new(&cargo);
                 c.args(["test", "--lib", "--no-run", "--message-format=json"]);
                 c.args(["--target", &tools.host]);
-                // Don't inherit an outer RUSTC pin (e.g. from a wrapping
-                // build system); the active toolchain's default is what
-                // this tier measures.
                 c.env_remove("RUSTC");
                 c
             }
             Tier::NightlyDependencies | Tier::NightlyBuildStd => {
-                // Spawn nightly cargo via the selector style the probe
-                // validated (rustup shim `+nightly`, or explicit `rustup
-                // run nightly`) rather than the CARGO env binary (which is
-                // pinned to the outer toolchain). Only the final std/core
-                // escalation adds build-std; ordinary dependencies get true
-                // branch records from a much smaller side build.
+                // Not `$CARGO`, which is pinned to the outer toolchain.
                 let nightly = nightly.expect("nightly tier requires a probed toolchain");
                 let mut c = nightly.selector.command("cargo");
                 c.args(["test", "--lib", "--no-run", "--message-format=json"]);
@@ -1480,9 +1189,7 @@ fn prepare_side_binary_selected(
                 .env("VERUS_SPEC_CHECK_COVDRIVER_NO_MIR_INLINE", "1")
                 .env("VERUS_SPEC_CHECK_COVDRIVER_SYSROOT", sysroot);
         }
-        // Rescue selection travels as a compile-time env var read by the
-        // generated replay tests through option_env!. Ensure an inherited
-        // value never leaks into an all-target build.
+        // Read at compile time via `option_env!`; must not leak into an all-target build.
         match rescue_selectors {
             Some(selectors) => {
                 cmd.env("VERUS_SPEC_CHECK_COVEXT_RESCUE_SELECTORS", selectors);
@@ -1496,10 +1203,6 @@ fn prepare_side_binary_selected(
             .env("CARGO_TARGET_DIR", &scratch)
             .env("RUSTFLAGS", rustflags.trim())
             .env("VERUS_SPEC_CHECK_COV_FUZZ_EXT_INNER", "1")
-            // See the RUSTFLAGS note above: the encoded variant would
-            // override the flags we just assembled. RUSTC is handled
-            // per-tier in the match above (Stable: un-inherit any outer
-            // pin; Nightly: pin to the probed nightly toolchain's rustc).
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .output()
             .map_err(|e| format!("spawn cargo for side build: {e}"))?;
@@ -1513,9 +1216,7 @@ fn prepare_side_binary_selected(
             ));
         }
 
-        // The lib test executable, from cargo's JSON messages (robust
-        // against target-dir layout differences, e.g. build-std's
-        // `target/<triple>/` nesting).
+        // From JSON messages, robust to target-dir layout (build-std nests `<triple>/`).
         let stdout = String::from_utf8_lossy(&build_out.stdout);
         let mut binary: Option<PathBuf> = None;
         for line in stdout.lines() {
@@ -1584,9 +1285,6 @@ fn profile_replay(
         &run_dir,
     );
     if result.is_err() {
-        // A failed replay leaves no reusable evidence (the measurement is
-        // invalidated fail-closed); drop the scratch dir instead of
-        // leaking partial genomes/profiles onto disk.
         let _ = std::fs::remove_dir_all(&run_dir);
     }
     result
@@ -1601,10 +1299,7 @@ fn profile_replay_in(
     genomes: &[Vec<u8>],
     run_dir: &Path,
 ) -> Result<Profile, String> {
-    // `module_path!()` includes the crate name, while libtest's displayed and
-    // `--exact`-matchable test name starts at the first module. Strip exactly
-    // that leading crate component; the completion marker still proves that
-    // the selected replay body actually ran.
+    // libtest names omit the crate component that `module_path!()` includes.
     let libtest_name = replay_test
         .split_once("::")
         .map(|(_, name)| name)
@@ -1695,14 +1390,7 @@ fn profile_replay_in(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Extraction: llvm-cov export -> per-target aggregation
-// ---------------------------------------------------------------------------
-
-/// Whether two source-file spellings name the same file, allowing one
-/// to be a PATH-BOUNDARY suffix of the other (the manifest's diagnostic
-/// strings and llvm-cov's filenames qualify paths differently).
-/// `.../core/src/option.rs` ↔ `option.rs` agrees; `my_option.rs` does not.
+/// Path-boundary suffix match: `.../core/src/option.rs` agrees with `option.rs`, not `my_option.rs`.
 fn files_agree(a: &str, b: &str) -> bool {
     if a == b {
         return true;
@@ -1715,26 +1403,14 @@ fn files_agree(a: &str, b: &str) -> bool {
     suffix_of(a, b) || suffix_of(b, a)
 }
 
-/// Witness each MIR branch arm through llvm-cov REGION counters: an
-/// arm's anchor (its target block's start position, from the covdriver
-/// manifest) is mapped to the SMALLEST code region containing it, and
-/// the arm is witnessed iff that region's counter fired in any matched
-/// instantiation. This is what makes `match`-based bodies
-/// branch-accessible — llvm emits no "branches" records for them, but
-/// every arm body is its own counted region.
-///
-/// Fail-closed: an anchor that maps to NO region aborts witnessing for
-/// the whole target (the caller keeps proxy evidence and prints the
-/// reason) — partial arm evidence is never presented as complete.
+/// Reads each MIR arm via its smallest containing region; any unmapped anchor aborts (never partial evidence).
 fn witness_arms(
     arm_spans: &[crate::cov_mir::MirArmSpan],
     region_hits: &BTreeMap<(String, u32, u32, u32, u32), bool>,
 ) -> Result<Vec<bool>, String> {
     let mut witnessed = Vec::with_capacity(arm_spans.len());
     for (index, arm) in arm_spans.iter().enumerate() {
-        // Smallest containing region: fewest spanned lines, then
-        // narrowest columns (single-line regions only — a multi-line
-        // region's column span is not meaningful to compare).
+        // Column width only compares meaningfully for single-line regions.
         let mut best: Option<((u32, u32), bool)> = None;
         for ((file, l1, c1, l2, c2), hit) in region_hits {
             if !files_agree(file, &arm.file) {
@@ -1763,12 +1439,7 @@ fn witness_arms(
     Ok(witnessed)
 }
 
-/// Conservative arm witnessing for the `llvm-cov show` fallback. Region
-/// display lines expose a start column (`^COUNT`) but no end span. Map each
-/// MIR arm to the nearest region start at or before its anchor column on the
-/// same line, requiring every arm to receive a DISTINCT counter. If no
-/// sub-line marker exists, a whole-line counter is accepted only when that
-/// source line belongs to exactly one arm. Any ambiguity fails closed.
+/// `show` gives region starts but no ends, so every arm must map to a distinct counter; ambiguity fails closed.
 fn witness_arms_by_show_counters(
     arm_spans: &[crate::cov_mir::MirArmSpan],
     line_hits: &BTreeMap<u32, bool>,
@@ -1793,7 +1464,6 @@ fn witness_arms_by_show_counters(
             source_file = Some(&arm.file);
         }
 
-        // Greatest displayed region-start column not after the MIR anchor.
         let region = region_start_hits
             .range((arm.line, 0)..=(arm.line, arm.col))
             .next_back()
@@ -1826,11 +1496,7 @@ fn witness_arms_by_show_counters(
     Ok(witnessed)
 }
 
-/// Extract one target's coverage from the profile. `Ok(None)` means no
-/// function records matched (candidate for tier escalation).
-/// `resolution`, when present, carries the target's MIR resolution:
-/// complete arm-anchor sets drive [`witness_arms`] evidence; anything
-/// less still annotates the measurement with the MIR arm denominator.
+/// `Ok(None)` means no records matched, a candidate for tier escalation.
 fn extract_target(
     tools: &LlvmTools,
     profile: &Profile,
@@ -1839,20 +1505,7 @@ fn extract_target(
 ) -> Result<Option<ExtMeasurement>, String> {
     let matcher =
         TargetMatcher::new_with_generic_type_params(ext.target_path, ext.generic_type_params);
-    // Ask llvm-cov to pre-filter by the last path segment (regex over
-    // MANGLED names — v0 manglings embed the plain fn name, so a
-    // substring regex keeps the export small); precise matching happens
-    // on the demangled names below.
-    //
-    // `--num-threads=1`: llvm-cov's parallel per-file summary
-    // computation has crashed (SIGSEGV in `getInstantiationGroups`
-    // under its thread pool) on larger binaries; single-threading it
-    // costs little on a filtered export. The crash is FLAKY (the same
-    // command on the same inputs succeeds on retry), so a failed
-    // filtered export is retried and then falls back to an UNFILTERED
-    // export (a different llvm-cov code path; bigger output, which the
-    // demangled-name matching below filters anyway). Measurement
-    // tooling flake shouldn't sink the report.
+    // Single-threaded, retried, then unfiltered: llvm-cov flakily SIGSEGVs in its thread pool.
     let run_export = |name_regex: Option<String>| {
         let mut c = Command::new(&tools.cov);
         c.args(["export", "--num-threads=1", "--instr-profile"])
@@ -1881,13 +1534,7 @@ fn extract_target(
     }
     if !export.status.success() {
         failures.push(describe_failure("unfiltered export", &export));
-        // `llvm-cov export`'s per-file summary computation SIGSEGVs on
-        // some build-std coverage data (deterministically — observed on
-        // the nightly-tier profile of a vstd-sized binary, crash in
-        // `getInstantiationGroups` under its thread pool, LLVM bug).
-        // `llvm-cov show` renders the same data fine, so fall back to
-        // text extraction. The fallback retains the MIR resolution and
-        // can witness only arms on distinct instrumented source lines.
+        // `export` deterministically SIGSEGVs on some build-std data (LLVM bug); `show` handles it.
         return extract_target_via_show(
             tools,
             profile,
@@ -1904,9 +1551,7 @@ fn extract_target(
         .cloned()
         .unwrap_or_default();
 
-    // Aggregate across instantiations, deduping regions/branches by
-    // source span so N instantiations don't inflate the denominator.
-    // A span counts as hit if ANY instantiation executed it.
+    // Dedupe by span so instantiations do not inflate the denominator; hit if any hit.
     let mut region_hits: BTreeMap<(String, u32, u32, u32, u32), bool> = BTreeMap::new();
     let mut branch_arm_hits: BTreeMap<(String, u32, u32, u32, u32, u8), bool> = BTreeMap::new();
     let mut candidate_source_files: BTreeSet<String> = BTreeSet::new();
@@ -1938,8 +1583,7 @@ fn extract_target(
                 .cloned()
                 .unwrap_or_else(|| "?".to_string())
         };
-        // Region record: [l1, c1, l2, c2, count, fileID, expandedFileID, kind]
-        // kind 0 = code region (the only kind that counts).
+        // [l1, c1, l2, c2, count, fileID, expandedFileID, kind]; only kind 0 (code) counts.
         if let Some(regions) = f["regions"].as_array() {
             for r in regions {
                 let Some(r) = r.as_array() else { continue };
@@ -1962,8 +1606,7 @@ fn extract_target(
                 *e = *e || hit;
             }
         }
-        // Branch record: [l1, c1, l2, c2, trueCount, falseCount, fileID,
-        // expandedFileID, kind]. Two arms per record.
+        // [l1, c1, l2, c2, trueCount, falseCount, fileID, expandedFileID, kind].
         if let Some(branches) = f["branches"].as_array() {
             for b in branches {
                 let Some(b) = b.as_array() else { continue };
@@ -2006,14 +1649,7 @@ fn extract_target(
     let mut branches_total = branch_arm_hits.len() as u32;
     let mut branches_hit = branch_arm_hits.values().filter(|h| **h).count() as u32;
 
-    // Arm witnessing: when the MIR manifest supplied the target's
-    // complete arm anchors, read each arm's region counter. Witnessed
-    // evidence is PREFERRED over llvm's own branch records — the MIR
-    // inventory is the authoritative arm denominator (llvm records
-    // cover `if`/`&&`/`||` syntax only), and over region proxies.
-    // A resolution WITHOUT a usable anchor set still annotates the row
-    // with the MIR denominator, so a proxy percentage is always read
-    // next to the arm count it failed to witness.
+    // Witnessed MIR arms beat llvm branch records, which only cover `if`/`&&`/`||`.
     let mut evidence = if branches_total > 0 {
         ExtEvidenceKind::BranchArms
     } else {
@@ -2058,8 +1694,6 @@ fn extract_target(
         }
     }
 
-    // Unreached listing: witnessed arm anchors when arm evidence stands,
-    // else llvm branch arms, else regions.
     let mut unreached: BTreeSet<(String, u32)> = BTreeSet::new();
     if evidence == ExtEvidenceKind::MirArmsWitnessed {
         unreached.extend(witnessed_misses);
@@ -2119,27 +1753,7 @@ fn extract_target(
     }))
 }
 
-/// Fallback extraction through `llvm-cov show` text output (used when
-/// `export` crashes; see the call site). Output shape per matched
-/// instantiation:
-///
-/// ```text
-/// <mangled name>:
-///   890|    256|        pub const fn checked_add(...) {
-///   ------------------
-///   |  Branch (898:16): [True: 106, False: 150]
-///   ------------------
-///   899|    106|                None
-/// ```
-///
-/// Instrumented lines have a count field (possibly abbreviated, e.g.
-/// `4.10k` — only zero/nonzero matters here); uninstrumented lines have
-/// an empty one. Branch annotations carry `[True: n, False: m]` arm
-/// counts or `[Folded - Ignored]` (skipped). Lines/arms are deduped by
-/// line number across instantiations, hit if any instantiation hit
-/// them. Coarser than export (line- instead of region-level, and no
-/// source file attribution for the unreached list), hence the tier
-/// label suffix.
+/// Parses `llvm-cov show` text; coarser than export (line-level, no file attribution for unreached).
 fn extract_target_via_show(
     tools: &LlvmTools,
     profile: &Profile,
@@ -2180,7 +1794,7 @@ fn extract_target_via_show(
     let mut current_source_line: Option<(u32, usize)> = None;
 
     for line in text.lines() {
-        // Instantiation header: `<mangled>:` at column 0.
+        // Header: `<mangled>:` at column 0.
         if !line.starts_with(' ') && line.ends_with(':') && !line.contains('|') {
             let mangled = &line[..line.len() - 1];
             let demangled = format!("{:#}", rustc_demangle::demangle(mangled));
@@ -2198,10 +1812,7 @@ fn extract_target_via_show(
             continue;
         }
 
-        // `--show-regions` annotates a source line with one or more
-        // caret/count markers (`^0`, `^17`, `^4.10k`) aligned under the
-        // source text. Preserve their start columns as distinct counters;
-        // unlike whole-line counts, these can witness same-line MIR arms.
+        // Caret markers (`^0`, `^4.10k`) keep start columns so same-line MIR arms stay distinct.
         if !line.contains('|') {
             if let Some((source_line, source_offset)) = current_source_line {
                 for (pos, ch) in line.char_indices() {
@@ -2225,7 +1836,7 @@ fn extract_target_via_show(
             }
         }
         let trimmed = line.trim_start();
-        // Branch annotation: `|  Branch (L:C): [True: n, False: m]`.
+        // `|  Branch (L:C): [True: n, False: m]`.
         if let Some(rest) = trimmed.strip_prefix("|  Branch (") {
             let Some((coords, tail_part)) = rest.split_once("):") else {
                 continue;
@@ -2257,9 +1868,7 @@ fn extract_target_via_show(
             }
             continue;
         }
-        // Source line: `  NNN|  COUNT|source`. Uninstrumented lines
-        // have an empty count field; abbreviated counts (`4.10k`) only
-        // need zero/nonzero discrimination.
+        // `  NNN|  COUNT|source`; empty count means uninstrumented, abbreviated counts only need nonzero.
         let mut bars = line.match_indices('|');
         let _first_bar = bars.next();
         let source_offset = bars.next().map(|(index, _)| index + 1);
@@ -2415,38 +2024,15 @@ fn extract_target_via_show(
     }))
 }
 
-/// Matches an assume_spec target path against demangled llvm-cov
-/// function names. A demangled name matches when:
-///  - it ends with `::<last segment>` (modulo a generic suffix, and
-///    excluding `{closure}` records), and
-///  - the path component immediately BEFORE the last segment — the
-///    impl self type or parent module — agrees with the target's
-///    (compared by normalized base name, so `Vec<u32>` ↔ `Vec` and
-///    `<impl u32>` ↔ `u32`), and
-///  - inherent targets reject trait-impl demanglings (`<u32 as
-///    CheckedAdd>::checked_add` must not shadow `u32::checked_add`).
-///
-/// The self-segment comparison is what keeps lookalikes out: a bare
-/// token scan would accept `NonZero<u32>::checked_add` for target
-/// `u32::checked_add` (both contain "u32" and end in the segment).
-///
-/// Examples that must match:
-///  - `u32::checked_add` ↔ `core::num::<impl u32>::checked_add`
-///  - `<[u8]>::binary_search` ↔ `core::slice::<impl [u8]>::binary_search::<u8>`
-///  - `Vec::<T>::clear` (T substituted) ↔ `alloc::vec::Vec<u32>::clear`
-///  - `covext_dep::classify` ↔ `covext_dep::classify`
+/// Comparing the self segment keeps lookalikes like `NonZero<u32>::checked_add` out; inherent targets reject trait impls.
 struct TargetMatcher {
     last_seg: String,
     self_pattern: Option<SelfPattern>,
-    /// Final normalized trait-path segment for a qualified trait target.
     trait_base: Option<String>,
     require_inherent: bool,
 }
 
-/// A target self type after retaining only the distinctions needed for
-/// coverage identity matching. Generic slices are structural patterns:
-/// `<[T]>::method` must match each concrete slice monomorphization while
-/// concrete `<[u8]>::method` targets remain exact.
+/// Generic `<[T]>` matches any slice monomorphization; concrete `<[u8]>` stays exact.
 enum SelfPattern {
     Exact(String),
     GenericSlice { canonical: String },
@@ -2482,9 +2068,7 @@ impl SelfPattern {
     }
 }
 
-/// Return the element text for a slice self type, rejecting an array.
-/// Only a semicolon at the outer element level denotes an array, so a
-/// slice of arrays (`[[u8; 4]]`) remains a slice.
+/// Only an outer-level `;` means array, so `[[u8; 4]]` stays a slice.
 fn slice_element(component: &str) -> Option<&str> {
     let inner = component.strip_prefix('[')?.strip_suffix(']')?;
     let mut depth = 0usize;
@@ -2499,13 +2083,7 @@ fn slice_element(component: &str) -> Option<&str> {
     Some(inner)
 }
 
-/// Normalize a path component to its comparable base: strip an
-/// `<impl ...>` / `<...>` wrapper and whitespace, reduce a
-/// path-qualified type to its final segment (v0-demangled records
-/// spell ADT self types fully qualified: `<core::option::Option<u64>>`
-/// must compare as `Option`), and truncate generic arguments
-/// (`Vec<u32>` -> `Vec`) — except for slice/tuple/array self types
-/// (`[u8]`, `(A, B)`), which keep their full bracketed text.
+/// v0 demangling fully qualifies ADTs, so `<core::option::Option<u64>>` must reduce to `Option`; slices/tuples stay whole.
 fn normalize_self_component(comp: &str) -> String {
     let mut s = comp.trim().to_string();
     if s.starts_with('<') && s.ends_with('>') {
@@ -2521,13 +2099,8 @@ fn normalize_self_component(comp: &str) -> String {
     if s.starts_with('[') || s.starts_with('(') {
         return s;
     }
-    // `::<...>` is a turbofish on the preceding self type, not a path
-    // separator followed by an anonymous component. Canonicalize only this
-    // boundary so qualified vstd targets such as `BTreeMap::<K,V,A>` retain
-    // the `BTreeMap` base while ordinary module paths stay distinct.
+    // `::<` is a turbofish, not a separator, so `BTreeMap::<K,V,A>` keeps base `BTreeMap`.
     s = s.replace("::<", "<");
-    // Final path segment at bracket depth zero, then strip generics:
-    // `core::option::Option<u64>` -> `Option<u64>` -> `Option`.
     let last = last_path_component(&s).to_string();
     match last.find('<') {
         Some(pos) => last[..pos].to_string(),
@@ -2535,11 +2108,7 @@ fn normalize_self_component(comp: &str) -> String {
     }
 }
 
-/// Whether two trait paths (whitespace already removed) agree, allowing
-/// different qualification levels: the shorter spelling must equal the
-/// SEGMENT SUFFIX of the longer (`Clone` ↔ `core::clone::Clone`, but
-/// `example::Checked` ✗ `other::Checked`). Generic args on the final
-/// segment are ignored.
+/// Segment-suffix match: `Clone` agrees with `core::clone::Clone`, `example::Checked` not with `other::Checked`.
 fn trait_paths_agree(a: &str, b: &str) -> bool {
     let segs = |s: &str| -> Vec<String> {
         s.split("::")
@@ -2560,10 +2129,7 @@ fn trait_paths_agree(a: &str, b: &str) -> bool {
     long[long.len() - short.len()..] == short[..]
 }
 
-/// Split off the last `::`-separated component of a path prefix,
-/// respecting nesting (`<>`/`[]`/`()`), so
-/// `core::num::<impl u32>` -> `<impl u32>` and
-/// `alloc::vec::Vec<u32>` -> `Vec<u32>`.
+/// Nesting-aware: `core::num::<impl u32>` gives `<impl u32>`.
 fn last_path_component(prefix: &str) -> &str {
     let bytes = prefix.as_bytes();
     let mut depth = 0i32;
@@ -2589,12 +2155,7 @@ impl TargetMatcher {
         Self::new_with_generic_type_params(target_path, &[])
     }
 
-    /// Keep build-std `llvm-cov` queries narrow enough to avoid every
-    /// same-named function in the dependency graph. Generic slice methods
-    /// are constrained to the v0-mangled `core::slice` namespace and exact
-    /// encoded method length/name; precise self-type matching still happens
-    /// after demangling. Do not require the consuming crate as a suffix:
-    /// v0 can encode it as a back-reference (for example `split_atB4_`).
+    /// Narrows build-std queries; never require the consuming crate suffix, since v0 may back-reference it (`split_atB4_`).
     fn mangled_name_regex(&self, _binary: &Path) -> String {
         if matches!(self.self_pattern, Some(SelfPattern::GenericSlice { .. })) {
             return format!(
@@ -2608,8 +2169,6 @@ impl TargetMatcher {
 
     fn new_with_generic_type_params(target_path: &str, generic_type_params: &[&str]) -> Self {
         let require_inherent = !target_path.contains(" as ");
-        // Qualified-self form `<[u8]>::binary_search`: the self type is
-        // the bracketed prefix.
         if let Some(rest) = target_path.strip_prefix('<') {
             if let Some(close) = rest.rfind(">::") {
                 let inner = rest[..close].trim();
@@ -2628,8 +2187,6 @@ impl TargetMatcher {
                 };
             }
         }
-        // Ordinary path: drop `<...>` groups, split on `::`; the last
-        // segment is the fn, the one before it the self/parent.
         let mut cleaned = String::new();
         let mut depth = 0usize;
         for ch in target_path.chars() {
@@ -2688,10 +2245,7 @@ impl TargetMatcher {
         if self.last_seg.is_empty() {
             return false;
         }
-        // The demangled name must contain `::<last_seg>` at the end or
-        // followed only by a generic suffix (`::<u8>`). Closure records
-        // inside the target fn are excluded (their regions overlap the
-        // fn's own span anyway).
+        // Closure records are excluded; their regions overlap the fn's own span.
         let needle = format!("::{}", self.last_seg);
         let Some(pos) = demangled.rfind(&needle) else {
             return false;
@@ -2717,11 +2271,6 @@ impl TargetMatcher {
             let Some((_self_ty, trait_path)) = inner.split_once(" as ") else {
                 return false;
             };
-            // The two sides may spell the trait at different
-            // qualification levels (`Clone` vs `core::clone::Clone`):
-            // compare by SEGMENT SUFFIX — the shorter spelling must
-            // match the tail of the longer segment-for-segment, so
-            // `example::Checked` still rejects `other::Checked`.
             let got_trait = trait_path.trim().replace(' ', "");
             if !trait_paths_agree(want_trait, &got_trait) {
                 return false;
@@ -2774,10 +2323,6 @@ mod generic_self_pattern_tests {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Small helpers
-// ---------------------------------------------------------------------------
-
 fn capture_ok(bin: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(bin)
         .args(args)
@@ -2821,14 +2366,10 @@ fn side_build_diagnostics(stdout: &[u8], stderr: &[u8]) -> String {
     }
 
     let details = if !rendered.is_empty() {
-        // Cargo's JSON stream carries rustc diagnostics on stdout. Keep a
-        // bounded tail so a crate with many cascading errors does not flood
-        // the coverage report while still preserving rendered spans/notes.
+        // Bounded tail so cascading errors do not flood the report.
         tail(&rendered.join("\n"), 80)
     } else {
-        // Resolver/toolchain failures may occur before Cargo emits any
-        // compiler-message objects. Preserve non-JSON stdout and stderr as
-        // the fallback rather than collapsing them to a generic build error.
+        // Resolver/toolchain failures emit no compiler messages; keep raw output.
         let mut fallback = Vec::new();
         if !raw_stdout.is_empty() {
             fallback.push(format!(
@@ -2846,8 +2387,7 @@ fn side_build_diagnostics(stdout: &[u8], stderr: &[u8]) -> String {
         }
     };
 
-    // Defused: this reason is embedded in test output that downstream
-    // tooling greps for build-failure markers.
+    // Defused: downstream tooling greps test output for build-failure markers.
     crate::cov_mir::sanitize_compiler_output(&details)
 }
 
@@ -2857,8 +2397,6 @@ fn tail(s: &str, n: usize) -> String {
     lines[start..].join("\n")
 }
 
-/// Crate-internal accessors for the `cov_mir` manifest pass (same
-/// scratch root and progress/tail conventions as the side builds).
 pub(crate) fn scratch_base_of(crate_dir: &str) -> PathBuf {
     scratch_base(crate_dir)
 }
@@ -2867,9 +2405,6 @@ pub(crate) fn tail_of(s: &str, n: usize) -> String {
     tail(s, n)
 }
 
-/// Progress note to the controlling terminal (same convention as the
-/// report itself): visible inline under plain `cargo test`, routed to
-/// stderr in quiet mode.
 pub(crate) fn progress(msg: &str) {
     #[cfg(unix)]
     if !crate::cov_fuzz::quiet_requested() {
@@ -2886,9 +2421,6 @@ pub(crate) fn progress(msg: &str) {
 mod tests {
     use super::*;
 
-    /// LLVM major extraction from `rustc -vV` and from a tool's
-    /// `--version` text — the inputs the nightly-tier version-match
-    /// probe compares.
     #[test]
     fn llvm_major_parsers() {
         let vv = "rustc 1.98.0-nightly (b30f3df3b 2026-06-11)\n\
@@ -2898,16 +2430,8 @@ mod tests {
                   LLVM version: 21.1.2\n";
         assert_eq!(llvm_major_from_vv(vv), Some(21));
         assert_eq!(llvm_major_from_vv("no llvm line here"), None);
-        // Tool-output shape: "Apple LLVM version 20.1.6\n  optimized build".
-        // (llvm_major_of_tool shells out; its text parsing is the same
-        // find-"LLVM version"-then-major logic, exercised via the vv
-        // parser above and the mismatch e2e behavior.)
     }
 
-    /// std/core/alloc-origin targets route straight to build-std; the
-    /// exact path shapes come from the vstd annotations (primitives,
-    /// qualified-self slices/traits, std containers, explicit crate
-    /// roots).
     #[test]
     fn std_origin_routing_recognizes_vstd_target_shapes() {
         for path in [
@@ -2941,9 +2465,6 @@ mod tests {
         }
     }
 
-    /// Dependency-crate targets must NOT be routed to build-std first —
-    /// the dependency tier is much cheaper and produces true branch
-    /// records for them.
     #[test]
     fn dependency_targets_are_not_std_origin() {
         for path in [
@@ -2959,33 +2480,22 @@ mod tests {
         }
     }
 
-    /// v0-demangled records spell ADT self types PATH-QUALIFIED
-    /// (`<core::option::Option<u64>>::is_some`); the matcher must
-    /// reduce them to the base name the target spells (`Option`).
-    /// This was the second half of why Option/Vec records never
-    /// matched even when instantiated.
     #[test]
     fn matcher_handles_v0_path_qualified_self() {
         let m = TargetMatcher::new("Option::<T>::is_some");
         assert!(m.matches("<core::option::Option<u64>>::is_some"));
         assert!(m.matches("<core::option::Option<u32>>::is_some"));
-        // Lookalike self types must still be rejected.
         assert!(!m.matches("<core::result::Result<u64, u8>>::is_some"));
 
         let m = TargetMatcher::new("Vec::<T,A>::pop");
         assert!(m.matches("<alloc::vec::Vec<u64, alloc::alloc::Global>>::pop"));
         assert!(!m.matches("<alloc::collections::vec_deque::VecDeque<u64>>::pop"));
 
-        // Trait impls in v0 form: `<alloc::vec::Vec<u64> as
-        // core::ops::deref::Deref>::deref`.
         let m = TargetMatcher::new("<Vec<T,A> as core::ops::Deref>::deref");
         assert!(
             m.matches("<alloc::vec::Vec<u64, alloc::alloc::Global> as core::ops::Deref>::deref")
         );
 
-        // Trait spelled short on the target side, fully qualified in
-        // the record; compared by final segment, disambiguated by the
-        // self base.
         let m = TargetMatcher::new("<i8 as Clone>::clone");
         assert!(m.matches("<i8 as core::clone::Clone>::clone"));
         assert!(!m.matches("<i16 as core::clone::Clone>::clone"));
@@ -3000,12 +2510,8 @@ mod tests {
         assert!(!m.matches("core::num::<impl u32>::checked_add_unsigned"));
         assert!(!m.matches("core::num::<impl u64>::checked_add"));
         assert!(!m.matches("compiler_builtins::int_traits::Int::checked_add"));
-        // A dependency crate's TRAIT impl over the same self type must
-        // not shadow the inherent std target (the num-traits false
-        // positive that blocked tier escalation).
+        // A dependency trait impl must not shadow the inherent std target.
         assert!(!m.matches("<u32 as num_traits::ops::checked::CheckedAdd>::checked_add"));
-        // Same-name methods on OTHER self types (the NonZero false
-        // positive: 12 instantiations matched via a bare `u32` token).
         assert!(!m.matches("core::num::nonzero::NonZero<u32>::checked_add"));
         assert!(!m.matches("core::num::nonzero::<impl NonZero<u32>>::checked_add"));
         assert!(!m.matches("core::num::saturating::Saturating<u32>::checked_add"));
@@ -3019,14 +2525,12 @@ mod tests {
         assert!(!m.matches("core::slice::<impl [u8]>::binary_search_by"));
         assert!(!m.matches("core::slice::<impl [u16]>::binary_search"));
         assert!(!m.matches("alloc::collections::vec_deque::VecDeque<u8>::binary_search"));
-        // Closure records inside the target are excluded.
         assert!(!m.matches("core::slice::<impl [u8]>::binary_search::{closure#0}"));
     }
 
     #[test]
     fn matcher_compares_self_base_ignoring_generic_args() {
         let m = TargetMatcher::new("Vec::<T>::clear");
-        // `T` is monomorphized away: `Vec<u32>` still matches base `Vec`.
         assert!(m.matches("alloc::vec::Vec<u32>::clear"));
         assert!(!m.matches("std::collections::HashMap<u32, u32>::clear"));
         assert!(!m.matches("alloc::collections::vec_deque::VecDeque<u32>::clear"));
@@ -3040,14 +2544,12 @@ mod tests {
         assert!(!m.matches("covext_dep::nested::classify_all"));
     }
 
-    /// Arm witnessing maps each MIR arm anchor to the SMALLEST llvm-cov
-    /// region containing it and reads that region's counter.
     #[test]
     fn witness_arms_reads_smallest_containing_region() {
         use crate::cov_mir::MirArmSpan;
         let file = "library/core/src/option.rs".to_string();
         let mut regions = BTreeMap::new();
-        // Whole-fn region (hit — the fn was entered).
+        // Whole-fn region, hit.
         regions.insert((file.clone(), 640u32, 5u32, 650u32, 6u32), true);
         // Arm 0's region: hit.
         regions.insert((file.clone(), 643, 9, 643, 15), true);
@@ -3066,13 +2568,10 @@ mod tests {
             },
         ];
         let witnessed = witness_arms(&arms, &regions).expect("maps");
-        // Arm 1 must read ITS region (miss), not the enclosing hit
-        // whole-fn region.
+        // Arm 1 must read its own region, not the enclosing whole-fn one.
         assert_eq!(witnessed, vec![true, false]);
     }
 
-    /// An anchor mapping to NO region fails the whole witnessing —
-    /// partial arm evidence is never presented as complete.
     #[test]
     fn witness_arms_fails_closed_on_unmapped_anchor() {
         use crate::cov_mir::MirArmSpan;
@@ -3087,7 +2586,6 @@ mod tests {
         assert!(err.contains("maps to no llvm-cov region"), "{err}");
     }
 
-    /// File agreement requires a PATH-BOUNDARY suffix, not substring.
     #[test]
     fn file_agreement_is_path_boundary_safe() {
         assert!(files_agree("a/b/option.rs", "option.rs"));
@@ -3097,7 +2595,6 @@ mod tests {
         assert!(!files_agree("a/b/my_option.rs", "option.rs"));
     }
 
-    /// Witnessed arm evidence is threshold-eligible, same as llvm arms.
     #[test]
     fn witnessed_arms_satisfy_branch_pct() {
         let m = ExtMeasurement {

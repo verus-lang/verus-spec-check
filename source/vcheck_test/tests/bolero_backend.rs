@@ -1,13 +1,8 @@
 mod common;
 use common::*;
 
-// Mode dispatch: the new `mode = "fuzz"` spelling, `mode = "kani"`, and
-// the legacy `backend = "bolero"` spelling, all in one case so a
-// regression in any one shows up together
 test_bolero_one_file! {
     #[test] mode_spellings vcheck_code! {
-        // New `mode = "fuzz"` spelling, primitive contract with a
-        // precondition.
         #[vcheck(mode = "fuzz")]
         fn safe_double(x: u32) -> (r: u32)
             requires x <= u32::MAX / 2,
@@ -16,7 +11,6 @@ test_bolero_one_file! {
             x + x
         }
 
-        // Multi-param, no precondition.
         #[vcheck(mode = "fuzz")]
         fn triple_sum(a: u8, b: u8, c: u8) -> (r: u32)
             ensures r == a as u32 + b as u32 + c as u32,
@@ -24,9 +18,7 @@ test_bolero_one_file! {
             a as u32 + b as u32 + c as u32
         }
 
-        // `mode = "kani"`: same emitted harness as `mode = "fuzz"`,
-        // intended for `cargo bolero test ... --engine kani`. Under plain
-        // `cargo test` it runs as a random smoke test.
+        // Under plain `cargo test` kani mode runs as a random smoke test.
         #[vcheck(mode = "kani")]
         fn safe_add_kani(a: u16, b: u16) -> (r: u32)
             ensures r == a as u32 + b as u32,
@@ -34,9 +26,7 @@ test_bolero_one_file! {
             a as u32 + b as u32
         }
 
-        // Legacy spelling, and a zero-param fn: exercises the bolero
-        // zero-parameter generator path (`with_generator(constant(()))`
-        // plus a `|()|` closure).
+        // Legacy spelling plus the zero-parameter generator path.
         #[vcheck(backend = "bolero")]
         fn always_seven() -> (r: u32)
             ensures r == 7,
@@ -46,8 +36,6 @@ test_bolero_one_file! {
     } => HarnessOutcome::Pass { harnesses: 4 }
 }
 
-// Relational precondition (requires-as-skip path) and collection
-// generators.
 test_bolero_one_file! {
     #[test] precondition_and_collections vcheck_code! {
         #[vcheck(backend = "bolero")]
@@ -88,14 +76,7 @@ test_bolero_one_file! {
     } => HarnessOutcome::Pass { harnesses: 2 }
 }
 
-// `real` / float bridging on the bolero backend:
-//   - integer -> real exact conversion and multiplication in the real
-//     domain;
-//   - float <-> real, where NaN / +-inf inputs are unspecified in Verus so
-//     the harness skips them via the `reset_defined()` / `is_defined()`
-//     guard rather than failing;
-//   - real division plus `floor` bridging back to `int`, feeding an
-//     integer-domain comparison.
+// NaN and infinite floats are unspecified in Verus, so the harness skips them.
 test_bolero_one_file! {
     #[test] real_and_float_bridging vcheck_code! {
         #[vcheck(mode = "fuzz")]
@@ -121,9 +102,7 @@ test_bolero_one_file! {
     } => HarnessOutcome::Pass { harnesses: 3 }
 }
 
-// A broken contract must be caught on the bolero backend too — otherwise
-// the passing cases above can't distinguish "harness runs" from "harness
-// is a no-op".
+// Shows the passing cases above are not a no-op.
 test_bolero_one_file! {
     #[test] broken_contract_is_caught vcheck_code! {
         #[vcheck(mode = "fuzz")]

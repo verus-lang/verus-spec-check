@@ -1,38 +1,7 @@
-//! Golden-file expansion snapshots for the vcheck engine.
-//!
-//! These tests pin the exact token output of the two public engine
-//! entry points (`vcheck_provide_preprocess`, `expand_verus_spec_check`)
-//! for a set of representative inputs drawn from
-//! the `examples/` crates. They exist to make refactors of the engine
-//! internals provably behavior-preserving: any change to emitted
-//! tokens shows up as a snapshot diff.
-//!
-//! ## Updating snapshots
-//!
-//! ```bash
-//! UPDATE_VCHECK_SNAPSHOTS=1 cargo test -p verus_spec_check_engine --test expansion_snapshots
-//! ```
-//!
-//! Review the diff of `tests/snapshots/` before accepting.
-//!
-//! ## Determinism notes
-//!
-//! - The engine's `expand` entry point draws module ids from a
-//!   process-global counter, so all cases run inside ONE `#[test]`
-//!   in a fixed order, and `__verus_spec_check_<n>` ids are normalized to
-//!   `__verus_spec_check_ID` in the stored snapshots anyway (belt and
-//!   suspenders).
-//! - Snapshots are stored pretty-printed (brace-indented token text)
-//!   so mismatches produce reviewable diffs.
+//! Golden-file snapshots of engine token output. Update with `UPDATE_VCHECK_SNAPSHOTS=1`.
 
 use proc_macro2::TokenStream;
 
-// ---------------------------------------------------------------------------
-// Input parsing
-// ---------------------------------------------------------------------------
-
-/// Parse a source string into the `Vec<verus_syn::Item>` shape that
-/// `vcheck_provide_preprocess` consumes (i.e. the items inside `verus!{}`).
 fn parse_items(src: &str) -> Vec<verus_syn::Item> {
     use verus_syn::parse::Parser;
     let ts: TokenStream = src
@@ -50,20 +19,12 @@ fn parse_items(src: &str) -> Vec<verus_syn::Item> {
         .unwrap_or_else(|e| panic!("parse items failed: {e}"))
 }
 
-// ---------------------------------------------------------------------------
-// Snapshot rendering
-// ---------------------------------------------------------------------------
-
-/// Render a token stream as brace-indented text so snapshot diffs are
-/// reviewable. Purely syntactic: no token is added, dropped, or
-/// reordered. Shared with the `VERUS_SPEC_CHECK_EXPAND_DIR` dump hook behind
-/// `cargo vcheck expand` — one renderer, so snapshots and dumps agree.
+/// Shares the renderer with `cargo vcheck expand` so snapshots and dumps agree.
 fn pretty(ts: &TokenStream) -> String {
     verus_spec_check_engine::pretty_tokens(ts)
 }
 
-/// Normalize counter-derived harness-module ids (`__verus_spec_check_<n>`)
-/// so snapshots don't depend on how many expansions ran before.
+/// Normalizes counter-derived `__verus_spec_check_<n>` ids.
 fn normalize(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -85,18 +46,12 @@ fn normalize(s: &str) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Golden-file plumbing
-// ---------------------------------------------------------------------------
-
 fn snapshot_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("snapshots")
 }
 
-/// Compare `actual` against the stored golden file, or (re)write it when
-/// `UPDATE_VCHECK_SNAPSHOTS` is set. Returns an error message on mismatch.
 fn check_snapshot(name: &str, actual: &str) -> Result<(), String> {
     let path = snapshot_dir().join(format!("{name}.snap"));
     if std::env::var("UPDATE_VCHECK_SNAPSHOTS").is_ok() {
@@ -113,7 +68,6 @@ fn check_snapshot(name: &str, actual: &str) -> Result<(), String> {
     if expected == actual {
         return Ok(());
     }
-    // Locate the first differing line for a focused failure message.
     let mut line_no = 1usize;
     let mut exp_lines = expected.lines();
     let mut act_lines = actual.lines();
@@ -133,20 +87,13 @@ fn check_snapshot(name: &str, actual: &str) -> Result<(), String> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Cases
-// ---------------------------------------------------------------------------
-
 struct Case {
     name: &'static str,
     src: &'static str,
-    /// Also run `expand_verus_spec_check` on the folded engine block(s) found
-    /// in the preprocessed output.
     expand: bool,
 }
 
 const CASES: &[Case] = &[
-    // Free fn + Vec/slice params + spec fns.
     Case {
         name: "smoke_free_fn_vec",
         expand: true,
@@ -187,7 +134,6 @@ const CASES: &[Case] = &[
             }
         "#,
     },
-    // User struct + enum + spec impls + #[vcheck] method.
     Case {
         name: "user_struct_enum_closure",
         expand: true,
@@ -239,7 +185,6 @@ const CASES: &[Case] = &[
             }
         "#,
     },
-    // Generic fn with a #[vcheck(T = u32)] instantiation; mirrors examples/mut.
     Case {
         name: "generic_subst_mut_param",
         expand: true,
@@ -252,7 +197,6 @@ const CASES: &[Case] = &[
             }
         "#,
     },
-    // &mut param with old(); exercises the old/final rewrite path.
     Case {
         name: "mut_param_old",
         expand: true,
@@ -266,7 +210,6 @@ const CASES: &[Case] = &[
             }
         "#,
     },
-    // external_vcheck_provide!: trusted exec twin for an external spec fn.
     Case {
         name: "external_vcheck_provide",
         expand: true,
@@ -293,7 +236,7 @@ const CASES: &[Case] = &[
             }
         "#,
     },
-    // Unresolved external spec fn: pins the tier-aware diagnostic text.
+    // Pins the unresolved external spec fn diagnostic text.
     Case {
         name: "diag_unresolved_spec_fn",
         expand: false,
@@ -305,11 +248,7 @@ const CASES: &[Case] = &[
             }
         "#,
     },
-    // `#[vcheck]` on a fn with NO contract clauses must be a hard compile
-    // error, not a silent no-harness expansion: during spec ablation
-    // (commenting out ensures), the fn used to drop out of the pipeline
-    // entirely — no `vcheck_<fn>` harness, dead-code warning on the fn,
-    // green run. The sentinel-based check in classify pins the failure.
+    // Contract-less #[vcheck] must be a hard error, not a silent no-harness expansion.
     Case {
         name: "diag_vcheck_no_contract",
         expand: true,
@@ -321,8 +260,7 @@ const CASES: &[Case] = &[
             }
         "#,
     },
-    // Method shape of the same diagnostic (scoped to the method's own
-    // marker, so unmarked helper methods in a folded impl stay exempt).
+    // Method shape is scoped to the method's own marker, so unmarked helpers stay exempt.
     Case {
         name: "diag_vcheck_no_contract_method",
         expand: true,
@@ -337,7 +275,6 @@ const CASES: &[Case] = &[
             }
         "#,
     },
-    // Bolero backend selection via mode = "fuzz".
     Case {
         name: "bolero_mode_fuzz",
         expand: true,
@@ -350,9 +287,7 @@ const CASES: &[Case] = &[
             }
         "#,
     },
-    // mode = "kani": pins the plain bolero harness (kani::proof attr,
-    // kani::assume lowering) PLUS the `__vcheck_kani_report` orchestration
-    // test that makes plain `cargo test` drive `cargo kani --tests`.
+    // Pins the `__vcheck_kani_report` test that makes `cargo test` drive `cargo kani --tests`.
     Case {
         name: "bolero_mode_kani",
         expand: true,
@@ -366,10 +301,7 @@ const CASES: &[Case] = &[
             }
         "#,
     },
-    // mode = "fuzz" with a precondition and a branching body: pins the
-    // guided-loop half of the cfg-split harness — instrumented twin +
-    // hit bits (branch feedback), requires -> guidance-bit lowering,
-    // ensures -> `ContractExec::Failed` with the original clause text.
+    // Pins the guided-loop half of the cfg-split fuzz harness.
     Case {
         name: "bolero_mode_fuzz_guided",
         expand: true,
@@ -389,7 +321,6 @@ const CASES: &[Case] = &[
             }
         "#,
     },
-    // #[vcheck] + #[vcheck_cov_mutate] mutation-testing harness.
     Case {
         name: "cov_mutate",
         expand: true,
@@ -404,10 +335,6 @@ const CASES: &[Case] = &[
             }
         "#,
     },
-    // #[vcheck] + #[vcheck_cov_fuzz] branch-coverage harness: instrumented
-    // twin + coverage-guided runner + report test. The body exercises
-    // if/else and `&&` short-circuit sites; the requires clause becomes
-    // a guidance-bit lowering in the runner.
     Case {
         name: "cov_fuzz",
         expand: true,
@@ -426,12 +353,7 @@ const CASES: &[Case] = &[
             }
         "#,
     },
-    // #[vcheck_cov_fuzz] on an assume_specification: the synthesized
-    // wrapper carries the target-path sentinel, so the cov_fuzz target
-    // is classified as EXTERNAL — no instrumented twin / marker /
-    // guided runner is emitted, just the stub + a target decl whose
-    // `external` field carries the wrapped path for the side-profile
-    // measurement.
+    // cov_fuzz on assume_specification is classified external: no instrumented twin.
     Case {
         name: "cov_fuzz_assume_spec_external",
         expand: true,
@@ -445,7 +367,6 @@ const CASES: &[Case] = &[
             ;
         "#,
     },
-    // assume_specification wrapper synthesis (concrete instantiation).
     Case {
         name: "assume_spec_wrapper",
         expand: true,
@@ -455,8 +376,6 @@ const CASES: &[Case] = &[
                 ensures v.deep_view().len() == 0;
         "#,
     },
-    // Generic assume_specification with no instantiation: pins the
-    // "needs concrete types" diagnostic.
     Case {
         name: "diag_generic_no_instantiation",
         expand: false,
@@ -466,7 +385,6 @@ const CASES: &[Case] = &[
                 ensures v.deep_view().len() == 0;
         "#,
     },
-    // Inline #[vcheck] assert inside a fn body.
     Case {
         name: "inline_assert",
         expand: true,
@@ -483,12 +401,6 @@ const CASES: &[Case] = &[
     },
 ];
 
-// ---------------------------------------------------------------------------
-// Driver
-// ---------------------------------------------------------------------------
-
-/// Extract the token bodies of every folded `verus_spec_check_unverified!` /
-/// `verus_spec_check_verified!` invocation in the preprocessed items.
 fn folded_engine_blocks(items: &[verus_syn::Item]) -> Vec<TokenStream> {
     use quote::ToTokens;
     let mut blocks = Vec::new();
@@ -502,19 +414,14 @@ fn folded_engine_blocks(items: &[verus_syn::Item]) -> Vec<TokenStream> {
                 blocks.push(m.mac.tokens.clone());
             }
         } else {
-            // Folded blocks can also appear nested inside modules; the
-            // current pass emits them at top level, so a miss here just
-            // means the case exercises no engine block.
+            // Nested folded blocks are not expected; the pass emits at top level.
             let _ = item.to_token_stream();
         }
     }
     blocks
 }
 
-/// All cases run inside one #[test] in declaration order: the engine's
-/// harness-module counter is process-global, so a fixed sequence keeps
-/// ids stable (they're normalized too, but stability makes goldens
-/// easier to read).
+/// One #[test] in fixed order: the harness-module counter is process-global.
 #[test]
 fn expansion_snapshots() {
     let mut failures: Vec<String> = Vec::new();

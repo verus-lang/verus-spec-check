@@ -1,16 +1,8 @@
 use super::*;
 
-/// Whole-block preprocessing for `#[vcheck]` and `#[vcheck_provide]`. Returns true
-/// if it rewrote `items`.
+/// Returns true if it rewrote `items`.
 pub fn vcheck_provide_preprocess(items: &mut Vec<Item>) -> bool {
-    // The folded block expands through `verus_spec_check_unverified!` in
-    // the `verus_spec_check` crate, whose harnesses need `alloc` and
-    // `std`. Builds that don't have those features
-    // (e.g. `--is-core` / `--no-std` / `--no-alloc`) can't resolve the
-    // path, so any synthesis we do would emit references that fail to
-    // link. Detect those modes via `vstd_kind()` and treat all vcheck
-    // markers as no-ops there: strip the markers so they don't surface
-    // as unknown attributes, then bail without folding anything.
+    // Harnesses need alloc/std; in no-std/core builds just strip the markers.
     let kind = crate::vstd_kind::vstd_kind();
     let is_no_alloc_std_build = matches!(
         kind,
@@ -45,7 +37,6 @@ pub fn vcheck_provide_preprocess(items: &mut Vec<Item>) -> bool {
         return any;
     }
 
-    // Detect any markers up front.
     let mut any_marker = false;
     for item in items.iter() {
         if item_has_attr(item, "vcheck_provide")
@@ -63,18 +54,13 @@ pub fn vcheck_provide_preprocess(items: &mut Vec<Item>) -> bool {
                     if impl_fn_has_attr(f, "vcheck") || impl_fn_has_attr(f, "vcheck_provide") {
                         any_marker = true;
                     }
-                    // Inline `#[vcheck] assert(...)` inside a method body
-                    // also counts: the engine block needs to fold the
-                    // enclosing method so the inline-assert harness
-                    // emitter can drive it.
+                    // inline `#[vcheck] assert` needs its enclosing fn folded
                     if crate::vcheck_assert::block_has_vcheck_inline_assert(&f.block) {
                         any_marker = true;
                     }
                 }
             }
         }
-        // Inline `#[vcheck] assert(...)` inside a free fn body. Same
-        // rationale as the impl-method case above.
         if let Item::Fn(f) = item {
             if crate::vcheck_assert::block_has_vcheck_inline_assert(&f.block) {
                 any_marker = true;
@@ -85,18 +71,7 @@ pub fn vcheck_provide_preprocess(items: &mut Vec<Item>) -> bool {
         return false;
     }
 
-    // Pre-pass: rewrite each `assume_specification` item that carries a
-    // `#[vcheck]` or `#[vcheck_provide]` marker into a synthesized exec wrapper fn
-    // bearing the same marker. The wrapper has `#[verifier::external_body]`
-    // (its body is a trusted call into the specified path) and the same
-    // requires/ensures, so the rest of the pipeline can treat it as an
-    // ordinary contract-bearing exec fn.
-    //
-    // The original `assume_specification` is preserved (with its markers
-    // stripped) so other code that depends on the contract — including
-    // verifier-side reasoning that resolves `<[T]>::is_empty` to its
-    // assumed spec — keeps working. Without this, marking an `assume_spec`
-    // would change the verifier's view of the surrounding crate.
+    // Marked assume_specifications get exec wrappers; the original stays so verification is unchanged.
     let mut synthesized_wrappers: Vec<Item> = Vec::new();
     for item in items.iter_mut() {
         if let Item::AssumeSpecification(asp) = item {
@@ -105,20 +80,7 @@ pub fn vcheck_provide_preprocess(items: &mut Vec<Item>) -> bool {
                 .iter()
                 .any(|a| attr_is(a, "vcheck") || attr_is(a, "vcheck_provide"))
             {
-                // An assume_specification may carry SEVERAL `#[vcheck(...)]`
-                // markers, one per concrete instantiation — e.g. a primary
-                // `#[vcheck(T = u32, ...)]` for ordinary behavior plus a
-                // `#[vcheck(T = (), ...)]` whose zero-sized element type makes
-                // usize::MAX-length containers constructible (the only way
-                // to reach combined-length overflow in `append`-style
-                // specs). Synthesize one wrapper per marker.
-                //
-                // Only the FIRST marker's wrapper keeps `#[vcheck_cov_fuzz]`
-                // (and other companion markers): coverage measurement wants
-                // one canonical instantiation, and duplicate cov targets
-                // would double-count arms. Secondary wrappers get a `_vN`
-                // ident suffix so their fns (and harness/test names) stay
-                // distinct.
+                // One wrapper per `#[vcheck]` instantiation; only the first keeps `vcheck_cov_fuzz` to avoid double-counting.
                 let vcheck_attrs: Vec<verus_syn::Attribute> = asp
                     .attrs
                     .iter()
@@ -166,19 +128,11 @@ pub fn vcheck_provide_preprocess(items: &mut Vec<Item>) -> bool {
                         synthesized_wrappers.push(Item::Fn(synthesized));
                     }
                 }
-                // Strip the markers from the original so the verifier
-                // doesn't see them as unknown attributes; the synthesized
-                // wrappers carry them and drive the harness.
                 asp.attrs
                     .retain(|a| !attr_is(a, "vcheck") && !attr_is(a, "vcheck_provide"));
             }
         }
-        // `#[vcheck(K = V, ...)]` on a *generic exec fn*: substituting into
-        // the item itself would monomorphize it in place and break every
-        // generic caller. Instead synthesize a parallel monomorphizing
-        // wrapper (same contract, trusted turbofish call into the
-        // original) carrying the marker, and strip the marker from the
-        // original so it keeps its generics.
+        // Generic exec fn: wrap instead of monomorphizing in place, which would break generic callers.
         if let Item::Fn(f) = item {
             let has_subst = f.attrs.iter().any(|a| attr_is(a, "vcheck"))
                 && item_marker_subst(item, "vcheck").map_or(false, |s| !s.is_empty());
@@ -191,44 +145,21 @@ pub fn vcheck_provide_preprocess(items: &mut Vec<Item>) -> bool {
                 }
             }
         }
-        // `#[vcheck_axiom]` on a proof / axiom fn: synthesize a parallel
-        // `#[verifier::external_body] #[vcheck]` exec wrapper. The original
-        // proof / axiom fn is preserved (with `#[vcheck_axiom]` stripped)
-        // so the verifier continues to see it; the wrapper carries the
-        // contract into the harness.
         if let Item::Fn(f) = item {
             if f.attrs.iter().any(|a| attr_is(a, "vcheck_axiom")) {
                 let f_copy = f.clone();
                 if let Some(synthesized) = synthesize_vcheck_wrapper_from_proof_fn(&f_copy) {
                     synthesized_wrappers.push(Item::Fn(synthesized));
                 }
-                // Strip `#[vcheck_axiom]` from the original so the
-                // verifier doesn't see it as an unknown attribute.
                 f.attrs.retain(|a| !attr_is(a, "vcheck_axiom"));
             }
         }
     }
     items.extend(synthesized_wrappers);
 
-    // Note: `int` / `nat` quantifier-bound variable types are handled
-    // narrowly inside the harness's lifted-clause synthesis, not block-
-    // wide. A block-wide rewrite would touch spec-fn bodies in a way that
-    // breaks Verus's spec semantics (Seq::index expects `int`, etc.). The
-    // engine still rejects `int`-bound quantifiers in spec-fn bodies; users
-    // should use runtime-primitive bounds (`usize`, `u32`, ...) there.
-
-    // Pre-pass: rewrite each marked trait impl `impl<T> Trait for X<T>`.
-    //   - If the Self type supports an inherent impl (it's a sibling
-    //     user-defined struct/enum), mangle method names with the trait
-    //     prefix and drop the trait header in place. The rest of the
-    //     pipeline then handles the impl as an inherent block.
-    //   - If the Self type doesn't support an inherent impl (primitive,
-    //     unsized, external-crate type), lift each marked method into a
-    //     free fn `<TraitPrefix>_<method>` taking the receiver as a typed
-    //     param. The harness drives those as ordinary free fns.
+    // Marked trait impls: rewrite to inherent if Self allows, else lift marked methods to free fns.
     {
-        // Compute per-index marker presence first so we don't have aliasing
-        // borrows when we mutate the items in place.
+        // computed first to avoid aliasing borrows during mutation
         let marker_at: Vec<bool> = items
             .iter()
             .map(|item| {
@@ -245,9 +176,6 @@ pub fn vcheck_provide_preprocess(items: &mut Vec<Item>) -> bool {
                 item_marker || method_marker
             })
             .collect();
-        // Walk indices once, deciding inherent-vs-lift per-impl.
-        // We accumulate replacement items separately and splice at the end
-        // because vec mutation while iterating is awkward.
         let mut replacements: Vec<(usize, Vec<Item>)> = Vec::new();
         for (i, item) in items.iter().enumerate() {
             if !marker_at[i] {
@@ -256,12 +184,9 @@ pub fn vcheck_provide_preprocess(items: &mut Vec<Item>) -> bool {
             if let Item::Impl(im) = item {
                 if im.trait_.is_some() {
                     if self_ty_supports_inherent_impl(im.self_ty.as_ref()) {
-                        // Will rewrite in place below.
                         continue;
                     }
-                    // Lift each method to a free fn, AND keep the original
-                    // impl block (with markers stripped) so other vstd code
-                    // that calls these methods directly still resolves.
+                    // original impl is kept so direct callers still resolve
                     let trait_prefix = im
                         .trait_
                         .as_ref()
@@ -270,8 +195,6 @@ pub fn vcheck_provide_preprocess(items: &mut Vec<Item>) -> bool {
                     let mut lifted: Vec<Item> = Vec::new();
                     for ii in &im.items {
                         if let ImplItem::Fn(f) = ii {
-                            // Only lift methods that carry the marker;
-                            // unmarked sibling methods stay where they are.
                             if !impl_fn_has_attr(f, "vcheck") && !impl_fn_has_attr(f, "vcheck_provide") {
                                 continue;
                             }
@@ -283,21 +206,17 @@ pub fn vcheck_provide_preprocess(items: &mut Vec<Item>) -> bool {
                             ) {
                                 lifted.push(Item::Fn(new_fn));
                             }
-                            // Methods that fail to lift get dropped here;
-                            // they'll surface as missing-fn errors at the
-                            // harness layer if the user marked one.
+                            // unliftable methods surface later as missing-fn errors
                         }
                     }
                     replacements.push((i, lifted));
                 }
             }
         }
-        // Apply in-place inherent rewrites for the cases we kept.
         for (i, item) in items.iter_mut().enumerate() {
             if !marker_at[i] {
                 continue;
             }
-            // Skip if we already chose to lift this impl.
             if replacements.iter().any(|(j, _)| *j == i) {
                 continue;
             }
@@ -307,16 +226,10 @@ pub fn vcheck_provide_preprocess(items: &mut Vec<Item>) -> bool {
                 }
             }
         }
-        // Splice replacements in (highest index first so positions don't
-        // shift under us). For each replacement: keep the ORIGINAL impl
-        // (with vcheck markers stripped from its methods so they pass through
-        // as ordinary trait impl methods) and INSERT the lifted free fns
-        // immediately after.
+        // highest index first so splicing doesn't shift pending positions
         replacements.sort_by(|a, b| b.0.cmp(&a.0));
         for (i, lifted) in replacements {
-            // Strip vcheck markers from the original impl's methods before
-            // it passes through to the verifier — they've been carried to
-            // the lifted free fns and shouldn't trigger another harness.
+            // markers moved to the lifted fns; avoid a second harness
             if let Item::Impl(im) = &mut items[i] {
                 for ii in &mut im.items {
                     if let ImplItem::Fn(f) = ii {
@@ -325,18 +238,12 @@ pub fn vcheck_provide_preprocess(items: &mut Vec<Item>) -> bool {
                     }
                 }
             }
-            // Insert lifted items right after the original impl. We splice
-            // an empty range starting at i+1 so the original is preserved.
             items.splice(i + 1..i + 1, lifted);
         }
     }
 
-    // 0. Reject misplaced markers up front with actionable errors. We do this
-    // BEFORE building the index so we can give precise placement guidance
-    // ("put `#[vcheck_provide]` on the struct/enum, free fn, or its method").
     let mut placement_errors: Vec<TokenStream2> = Vec::new();
     for item in items.iter() {
-        // `#[vcheck_provide]` on an item kind we can't fold.
         if item_has_attr(item, "vcheck_provide") {
             if let Some(kind) = vcheck_provide_unsupported_item_kind(item) {
                 let span = item_attr_span(item, "vcheck_provide")
@@ -357,13 +264,6 @@ or impl method instead.",
                 });
             }
         }
-        // `#[vcheck_provide]` / `#[vcheck]` on a method inside an impl: previously
-        // we rejected trait impls, but with feature-4 trait-impl folding the
-        // pre-pass below pre-rewrites them into inherent-shape impls. Defer
-        // the soundness check (associated-type projections, etc.) to the
-        // engine, which will produce a precise diagnostic when it can't
-        // lower a body. We still reject markers we can't make sense of:
-        // none currently — every shape is folded.
         let _ = item;
     }
     if !placement_errors.is_empty() {
@@ -373,8 +273,7 @@ or impl method instead.",
                 error_items.push(item);
             }
         }
-        // Stripping markers on the existing items so they don't reach rustc as
-        // unknown attributes alongside our diagnostics.
+        // strip markers so rustc sees only our diagnostics
         let mut sanitized = std::mem::take(items);
         for item in &mut sanitized {
             strip_attr_item(item, "vcheck_provide");
@@ -399,52 +298,24 @@ or impl method instead.",
 
     let index = build_index(items);
 
-    // 1. Seed sets:
-    //   - engine_idxs: indices that MUST go into the engine block (markers
-    //     and `external_vcheck_provide!` invocations).
-    //   - explicit_substs: the subst attached to each marker the user wrote.
-    //   - generic_seeds: typed seeds for the generics-aware closure pass.
-    //   - seed_idents: simpler ident-only seeds for the legacy closure (the
-    //     name-only path is still used to keep diagnostics for free spec-fn
-    //     calls cheap and unambiguous).
     let mut engine_idxs: HashSet<usize> = HashSet::new();
     let mut explicit_substs: HashMap<usize, Subst> = HashMap::new();
-    // Items folded into engine_idxs solely because their body contains a
-    // stmt-level `#[vcheck] assert(...)`. These get a skip-regular-harness
-    // sentinel stamped before strip so the downstream classify pass
-    // emits only the inline-assert harness, not a regular `vcheck_<fn>`
-    // harness for the enclosing fn (which would be a noisy by-product
-    // of the fold, not what the user asked for).
+    // folded only for an inline assert, so no regular `vcheck_<fn>` harness
     let mut inline_assert_only_idxs: HashSet<usize> = HashSet::new();
-    // Same idea for impl methods, addressed by (impl_item_idx, method_idx).
-    // The impl block is folded as a whole, but only methods that match
-    // the inline-assert-only criterion get the sentinel.
     let mut inline_assert_only_impl_methods: HashSet<(usize, usize)> = HashSet::new();
-    // Names referenced by #[vcheck] contracts -> closure seeds (legacy).
     let mut seed_idents: HashSet<String> = HashSet::new();
-    // Typed seeds for the generics-aware closure: (name, type-args, subst).
     let mut generic_seeds: Vec<(String, Vec<Type>, Subst)> = Vec::new();
-    // Free-function calls in #[vcheck] contracts.
-    // These must resolve to a sibling free spec fn; if not, they're external
-    // and need one of the resolution tiers.
     let mut vcheck_free_calls: HashSet<String> = HashSet::new();
-    // Names provided by `external_vcheck_provide!`: these resolve, so
-    // they suppress the diagnostic.
     let mut externally_provided: HashSet<String> = HashSet::new();
-    // Explicit #[vcheck_provide] types contribute themselves + their impls.
     let mut explicit_provided_types: HashSet<String> = HashSet::new();
 
     for (i, item) in items.iter().enumerate() {
-        // external_vcheck_provide! { ... } -> fold into the engine block (its
-        // `exec_<name>` companions land in the harness module) and register
-        // the provided names.
         if let Some(names) = external_provide_names(item) {
             engine_idxs.insert(i);
             for n in names {
                 externally_provided.insert(n);
             }
         }
-        // #[vcheck_provide] on a type / free fn.
         if item_has_attr(item, "vcheck_provide") {
             engine_idxs.insert(i);
             if let Some(s) = item_marker_subst(item, "vcheck_provide") {
@@ -453,8 +324,6 @@ or impl method instead.",
             if let Some(n) = type_def_name(item) {
                 explicit_provided_types.insert(n.to_string());
             }
-            // #[vcheck_provide] on a free fn: include it. If it's a free spec fn,
-            // also recurse into its body so nested calls are folded too.
             if let Item::Fn(f) = item {
                 collect_sig_idents(&f.sig, &mut seed_idents);
                 if matches!(f.sig.mode, FnMode::Spec(..)) {
@@ -462,7 +331,6 @@ or impl method instead.",
                 }
             }
         }
-        // #[vcheck] on a free fn: include the fn, seed closure from its contract.
         if item_has_attr(item, "vcheck") {
             if let Item::Fn(f) = item {
                 engine_idxs.insert(i);
@@ -472,7 +340,6 @@ or impl method instead.",
                 }
                 collect_contract_idents(&f.sig, &mut seed_idents);
                 collect_free_call_names(&f.sig, &mut vcheck_free_calls);
-                // Also seed the generics-aware walker.
                 let mut typed = Vec::<(String, Vec<Type>)>::new();
                 collect_contract_typed_refs(&f.sig, &mut typed);
                 for (n, a) in typed {
@@ -480,13 +347,7 @@ or impl method instead.",
                 }
             }
         }
-        // Inline `#[vcheck] assert(...)` inside a free fn body: same
-        // treatment as an item-level `#[vcheck]`. The fn must reach the
-        // engine block so the inline-assert harness emitter
-        // (`emit_inline_assert_block`) can pair the assert with an
-        // enclosing `ContractTarget`. Seed from the contract so any
-        // sibling spec fns / user types referenced by `requires` /
-        // `ensures` are folded too.
+        // inline-assert harnesses need the enclosing fn as a `ContractTarget`
         if let Item::Fn(f) = item {
             if !engine_idxs.contains(&i)
                 && !matches!(f.sig.mode, FnMode::Spec(..))
@@ -503,8 +364,7 @@ or impl method instead.",
                 }
             }
         }
-        // #[vcheck] / #[vcheck_provide] on a method inside an impl: include the
-        // whole impl block and the impl's Self type. 
+        // a marked method folds its whole impl block and Self type
         if let Item::Impl(im) = item {
             let mut impl_has_marker = false;
             let impl_attr_subst =
@@ -533,8 +393,6 @@ or impl method instead.",
                         if method_subst.is_none() {
                             method_subst = impl_fn_marker_subst(f, "vcheck_provide");
                         }
-                        // For a spec method, seed from its body so nested
-                        // references are folded.
                         collect_sig_idents(&f.sig, &mut seed_idents);
                         if matches!(f.sig.mode, FnMode::Spec(..)) {
                             collect_block_idents(&f.block, &mut seed_idents);
@@ -543,8 +401,6 @@ or impl method instead.",
                             explicit_provided_types.insert(self_name.to_string());
                         }
                     }
-                    // Inline `#[vcheck] assert(...)` inside a method body
-                    // without any item-level marker on the method
                     if !impl_fn_has_attr(f, "vcheck")
                         && !impl_fn_has_attr(f, "vcheck_provide")
                         && !matches!(f.sig.mode, FnMode::Spec(..))
@@ -570,8 +426,6 @@ or impl method instead.",
                 }
                 if let Some(self_name) = inherent_impl_self_name(item) {
                     seed_idents.insert(self_name.to_string());
-                    // Seed the generics-aware walker with the Self type and
-                    // its type-args, picking up the impl's marker subst.
                     let s_for_seed = explicit_substs.get(&i).cloned().unwrap_or_default();
                     let self_args: Vec<Type> = if let Item::Impl(im) = item {
                         if let Type::Path(tp) = im.self_ty.as_ref() {
@@ -592,10 +446,7 @@ or impl method instead.",
         }
     }
 
-    // 1b. Tier-aware diagnostic: any free spec-fn call in a #[vcheck] contract
-    // that does NOT resolve to a sibling free fn is defined outside this block
-    // and has no exec companion. Surface an actionable, path-inferred error
-    // rather than letting the engine emit a broken `exec_<name>(..)` call.
+    // Out-of-block free spec fns have no exec companion; error before the engine emits a broken call.
     let unresolved: Vec<String> = vcheck_free_calls
         .iter()
         .filter(|name| {
@@ -621,16 +472,11 @@ or impl method instead.",
                 error_items.push(item);
             }
         }
-        // Replace the block with only the diagnostics. Keeping the user's
-        // `#[vcheck]` fn would cause a cascade: its contract calls the undefined
-        // `exec_<name>` / spec fn, producing a second (E-coded) resolution
-        // error that obscures our actionable message. The compile_error stops
-        // the build cleanly with just the tier-aware guidance.
+        // Only diagnostics: keeping the fn would add cascading resolution errors.
         *items = error_items;
         return true;
     }
 
-    // 2. Pull in inherent impls of explicitly-provided types.
     for ty in &explicit_provided_types {
         if let Some(impl_idxs) = index.type_impls.get(ty) {
             for &ix in impl_idxs {
@@ -639,27 +485,15 @@ or impl method instead.",
         }
     }
 
-    // 3. Compute the closure from the seeds and union it in. Names covered by
-    // an `external_vcheck_provide!` stub are excluded from sibling folding
-    // (option 1): the provided exec companion is used instead, which lets a
-    // `#[vcheck]` reach specs whose body depends on cross-module spec fns.
     let closure = compute_closure(seed_idents, &externally_provided, items, &index);
     engine_idxs.extend(closure);
 
-    // 3a. Generics-aware closure: produces per-item substs by walking type-
-    // args along the call/reference graph from each `#[vcheck]` callsite.
     let generic_closure =
         compute_closure_with_substs(generic_seeds, &externally_provided, items, &index);
-    // Merge: indices from the typed walker join engine_idxs.
     for &idx in generic_closure.chosen.keys() {
         engine_idxs.insert(idx);
     }
-    // Build the final per-item subst map. Priority:
-    //   1. explicit_substs (a marker on the item itself).
-    //   2. generic_closure subst (inherited from a #[vcheck] callsite).
-    //   3. empty (item is non-generic).
-    // Conflicts between (1) and (2), or among multiple (2)s, are surfaced as
-    // diagnostics below.
+    // Priority: explicit marker subst, then inherited callsite subst, then empty.
     let mut item_substs: HashMap<usize, Subst> = HashMap::new();
     let mut item_subst_conflicts: Vec<InstantiationConflict> = generic_closure.conflicts;
     for (idx, generic_subst) in generic_closure.chosen {
@@ -680,8 +514,6 @@ or impl method instead.",
             item_substs.insert(idx, generic_subst);
         }
     }
-    // Items in engine_idxs but not in generic_closure.chosen: pick up explicit
-    // marker subst if any (else default).
     for &idx in &engine_idxs {
         if !item_substs.contains_key(&idx) {
             if let Some(explicit) = explicit_substs.get(&idx) {
@@ -692,7 +524,6 @@ or impl method instead.",
         }
     }
 
-    // 3a-conflicts: emit a diagnostic per disagreeing instantiation.
     if !item_subst_conflicts.is_empty() {
         let mut error_items: Vec<Item> = Vec::new();
         for c in &item_subst_conflicts {
@@ -726,7 +557,6 @@ the instantiation locally.",
                 .expect("conflict diagnostic must parse"),
             );
         }
-        // Strip markers and surface diagnostics + sanitized items.
         let mut sanitized = std::mem::take(items);
         for item in &mut sanitized {
             strip_attr_item(item, "vcheck_provide");
@@ -749,10 +579,6 @@ the instantiation locally.",
         return true;
     }
 
-    // 3a-unbound: any folded item with declared type-params and no subst (or
-    // a subst that doesn't bind every param) means the user wrote a
-    // generic `#[vcheck]` or `#[vcheck_provide]` without supplying enough
-    // instantiation. Emit a tailored diagnostic per item.
     let mut unbound_errors: Vec<TokenStream2> = Vec::new();
     for &idx in &engine_idxs {
         let params = match index.type_params_by_idx.get(&idx) {
@@ -861,18 +687,12 @@ contract reaches `{name}`, and the instantiation will be inherited automatically
         return true;
     }
 
-    // 3b. Diagnostic: any uninterp spec fn (or body-less spec fn) folded into
-    // the engine block has no body the engine can lower into a runnable
-    // companion. Surface a tailored error rather than letting `exec_spec`
-    // produce a "missing return expression" or "unsupported statement" error
-    // on the empty body.
+    // Body-less spec fns can't be lowered; error here instead of a confusing exec_spec error.
     let mut uninterp_errors: Vec<TokenStream2> = Vec::new();
     for &idx in &engine_idxs {
         let item = &items[idx];
         match item {
-            // `#[vcheck_view]` uninterp views are intentionally body-less: the
-            // engine lowers `view(x)` to the developer-supplied `realize` fn
-            // rather than compiling a companion, so they're exempt.
+            // `#[vcheck_view]` lowers to the user's `realize` fn, so no body is needed
             Item::Fn(f)
                 if is_uninterp_spec_fn(f) && !f.attrs.iter().any(|a| attr_is(a, "vcheck_view")) =>
             {
@@ -884,11 +704,7 @@ contract reaches `{name}`, and the instantiation will be inherited automatically
                 });
             }
             Item::Impl(im) => {
-                // Built-in routed carriers: the exec_spec rewriter routes
-                // method calls on these spec types to the runtime exec
-                // models (`.exec_count()`, `.exec_index()`, ...), so their
-                // uninterp method declarations are NOT dead ends — exempt
-                // them from the diagnostic.
+                // routed carriers' uninterp methods map to runtime exec models
                 let routed_carrier = inherent_impl_self_name(item)
                     .map(|n| matches!(n.to_string().as_str(), "Multiset" | "Map" | "Set" | "Seq"))
                     .unwrap_or(false);
@@ -921,9 +737,6 @@ contract reaches `{name}`, and the instantiation will be inherited automatically
                 error_items.push(item);
             }
         }
-        // Strip markers from the existing items so they don't reach rustc as
-        // unknown attributes alongside our diagnostics, and don't fold into
-        // the engine block (which would re-trigger the engine error).
         let mut sanitized = std::mem::take(items);
         for item in &mut sanitized {
             strip_attr_item(item, "vcheck_provide");
@@ -946,15 +759,8 @@ contract reaches `{name}`, and the instantiation will be inherited automatically
         return true;
     }
 
-    // 4. Partition: chosen indices (marker-stripped, substituted) -> engine
-    // block; rest stay. Per-item substitutions come from `item_substs`,
-    // computed by combining explicit markers and the generics-aware closure.
     let mut engine_items: Vec<Item> = Vec::new();
     let mut remaining: Vec<Item> = Vec::new();
-    // Track which sibling types had their type-params stripped, so we can
-    // also strip type-args from in-block references to them. e.g. once
-    // `Cell<V>` becomes `Cell`, every `Cell<u64>` in fields/impls becomes
-    // `Cell` too.
     let mut stripped_type_names: HashSet<String> = HashSet::new();
     for (i, item) in items.iter().enumerate() {
         if engine_idxs.contains(&i) {
@@ -969,30 +775,14 @@ contract reaches `{name}`, and the instantiation will be inherited automatically
     }
     for (i, mut item) in items.drain(..).enumerate() {
         if engine_idxs.contains(&i) {
-            // Stamp Miri-mode sentinel BEFORE stripping `#[vcheck]` so the
-            // downstream `verus_spec_check_unverified!` macro's classify pass can
-            // still recover `miri = "skip"`. The original `#[vcheck(...)]`
-            // attribute is stripped here (and only here) to keep it from
-            // surfacing to rustc as an unknown attribute.
+            // sentinels must be stamped before `#[vcheck]` is stripped
             stamp_miri_mode_sentinel_item(&mut item);
-            // Likewise stamp the backend sentinel before the `#[vcheck]` strip
-            // so the downstream pass can recover `backend = "bolero"`.
             stamp_backend_sentinel_item(&mut item);
-            // And the bolero-mode sentinel (`fuzz`/`kani`) so the downstream
-            // pass and tooling can recover the selected mode.
             stamp_bolero_mode_sentinel_item(&mut item);
-            // For free fns folded solely because of a stmt-level `#[vcheck]`
-            // assert, stamp the skip-regular-harness sentinel so the
-            // downstream classify pass doesn't emit a redundant
-            // `vcheck_<fn>` harness.
             if inline_assert_only_idxs.contains(&i) {
                 stamp_skip_regular_harness_on_attrs(item_attrs_mut(&mut item));
             }
             strip_attr_item(&mut item, "vcheck_provide");
-            // Convert (not just strip) `#[vcheck]` on free fns: the sentinel
-            // lets classify hard-error on a marked fn with no contract
-            // clauses instead of silently emitting nothing (see
-            // `convert_vcheck_to_sentinel_item`).
             convert_vcheck_to_sentinel_item(&mut item);
             if let Item::Impl(im) = &mut item {
                 for (mi, ii) in im.items.iter_mut().enumerate() {
@@ -1000,36 +790,24 @@ contract reaches `{name}`, and the instantiation will be inherited automatically
                         stamp_miri_mode_sentinel_impl_fn(f);
                         stamp_backend_sentinel_impl_fn(f);
                         stamp_bolero_mode_sentinel_impl_fn(f);
-                        // Same skip-regular-harness sentinel for impl
-                        // methods folded solely because of a stmt-level
-                        // `#[vcheck]` assert.
                         if inline_assert_only_impl_methods.contains(&(i, mi)) {
                             stamp_skip_regular_harness_on_attrs(Some(&mut f.attrs));
                         }
                         convert_vcheck_to_sentinel_impl_fn(f);
                         strip_attr_impl_fn(f, "vcheck_provide");
-                        // NOTE: deliberately do NOT strip `vcheck_cov_mutate`
-                        // or `vcheck_cov_fuzz` from items going to the engine.
-                        // The verus_spec_check classify step inside the engine
-                        // block needs the attribute to capture metadata; it
-                        // strips after capture.
+                        // keep `vcheck_cov_*`: classify reads then strips them
                     }
                 }
             }
-            // Apply the resolved substitution before handing the item to the
-            // engine. For non-generic items this is a no-op.
             if let Some(s) = item_substs.get(&i) {
                 if !s.is_empty() {
                     substitute_item(&mut item, s);
                 }
             }
-            // Strip type-args from references to monomorphized siblings.
             strip_type_args_for_names(&mut item, &stripped_type_names);
             engine_items.push(item);
         } else {
-            // Defensive: a stray `#[vcheck]` / `#[vcheck_provide]` on an item we did
-            // not fold (e.g. an unsupported item kind) must still be stripped
-            // so it never reaches rustc as an unknown attribute.
+            // stray markers on unfolded items must not reach rustc
             strip_attr_item(&mut item, "vcheck_provide");
             strip_attr_item(&mut item, "vcheck");
             if let Item::Impl(im) = &mut item {
@@ -1046,17 +824,11 @@ contract reaches `{name}`, and the instantiation will be inherited automatically
         }
     }
 
-    // If no items were folded despite a marker being present, the markers
-    // were on unsupported item kinds. We've already stripped them; emitting
-    // an empty engine block would be harmless but pointless, so skip it.
     if engine_items.is_empty() {
         *items = remaining;
         return true;
     }
-    // 5. Fold the engine group into one verus_spec_check_unverified! invocation.
-    // We emit the call through `::verus_spec_check::verus_spec_check_unverified!`
-    // rather than a `vstd` path so this works against stock vstd. Users only
-    // need `verus_spec_check` as a top-level crate dep.
+    // `::verus_spec_check` path (not vstd) so this works against stock vstd
     let macro_call: TokenStream2 = quote! {
         ::verus_spec_check::verus_spec_check_unverified! {
             #(#engine_items)*

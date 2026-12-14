@@ -1,13 +1,7 @@
 mod common;
 use common::*;
 
-// A violation gated behind a narrow precondition AND two nested body
-// branches with tight thresholds. One-shot random probability is
-// (6/256)^3 ≈ 1.3e-5 — a plain random smoke at the default budget would
-// most likely miss it — but the guided loop climbs it level by level:
-// the requires-guidance bit rewards `a >= 250`, then each nested
-// branch's hit bit rewards the next threshold. This is the case that
-// distinguishes "actual fuzzer" from "random sampling".
+// About 1e-5 odds for random sampling; only branch-guided search finds it reliably.
 test_bolero_one_file! {
     #[test] guided_search_finds_gated_violation vcheck_code! {
         #[vcheck(mode = "fuzz")]
@@ -28,8 +22,7 @@ test_bolero_one_file! {
     } => HarnessOutcome::FailsHarnessWith { needle: "found a contract violation" }
 }
 
-// The failure report carries the ORIGINAL ensures clause text (not the
-// lowered `__vcheck_int` form) and the decoded counterexample.
+// Reports the original clause text, not the lowered `__vcheck_int` form.
 test_bolero_one_file! {
     #[test] failure_reports_original_clause vcheck_code! {
         #[vcheck(mode = "fuzz")]
@@ -42,9 +35,6 @@ test_bolero_one_file! {
     } => HarnessOutcome::FailsHarnessWith { needle: "ensures clause failed: `r == x * 2`" }
 }
 
-// A precondition no sampled input can satisfy must fail loudly as
-// vacuous, not pass green having never evaluated the contract — the
-// bolero half's vacuity check, ported to the guided loop's stats.
 test_bolero_one_file! {
     #[test] unsatisfiable_requires_is_vacuous vcheck_code! {
         #[vcheck(mode = "fuzz")]
@@ -57,10 +47,7 @@ test_bolero_one_file! {
     } => HarnessOutcome::FailsHarnessWith { needle: "vacuous fuzz harness" }
 }
 
-// Impl-method target: exercises the method twin path (receiver lowered
-// to a `self_value` positional param) and the `<SelfTy>_<fn>`-suffixed
-// twin/hits/marker naming, on a passing contract with branches and a
-// precondition.
+// Pins the method twin path and `<SelfTy>_<fn>` suffixed naming.
 test_bolero_one_file! {
     #[test] method_target_passes vcheck_code! {
         pub struct Counter { pub v: u8 }

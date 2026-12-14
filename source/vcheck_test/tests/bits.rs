@@ -1,13 +1,9 @@
-//! Validates that the trusted implementations behind
-//! `<uXX>::{trailing,leading}_{zeros,ones}` match the recursive Verus
-//! spec definitions in `vstd::std_specs::bits`. Verus *axiomatizes* that
-//! equivalence via `assume_specification`.
+//! Checks the `assume_specification` axioms for `{trailing,leading}_{zeros,ones}` against vstd's recursive specs.
 
 mod common;
 use common::*;
 
-// Shared snippet, driven by BOTH the harness gate and the verify gate at
-// the bottom of this file, so the two can't drift apart.
+// Shared by the harness and verify gates so they cannot drift apart.
 fn u8_snippet() -> String {
     vcheck_code! {
         #[vcheck_provide]

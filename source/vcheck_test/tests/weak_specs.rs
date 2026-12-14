@@ -12,9 +12,6 @@ test_vcheck_one_file! {
             r * 2
         }
 
-        // Predicate-only: "the result is even" — the vstd Result::map
-        // style where the contract is a predicate the closure satisfies
-        // rather than an exact value match.
         #[vcheck_cov_mutate]
         #[vcheck]
         #[verifier::external_body]
@@ -25,8 +22,6 @@ test_vcheck_one_file! {
             r * 2
         }
 
-        // Tautological: mirrors `Result::map` when the closure has no
-        // ensures at all — any value of the right type is permitted.
         #[vcheck_cov_mutate]
         #[vcheck]
         #[verifier::external_body]
@@ -75,9 +70,6 @@ test_vcheck_one_file! {
             requires
                 vec.len() >= 1,
             ensures
-                // LOOSE: vacuous on u32, but mirrors the structural fact
-                // that an existential without index-pinning doesn't
-                // constrain the specific value returned.
                 out >= 0,
         {
             vec[0]
@@ -97,8 +89,6 @@ test_vcheck_one_file! {
     } => HarnessOutcome::PassWithMutationReport { harnesses: 2 }
 }
 
-// Verify gate (what `tools/verify_examples.sh` covered for
-// `examples/weak_specs/`).
 test_verify_one_file! {
     #[test] verify_partial_eq_vacuous_vs_tight partial_eq_snippet()
         => VerifyOutcome::Verifies

@@ -1,9 +1,6 @@
 mod common;
 use common::*;
 
-// Both arms of a simple if/else are reachable from the full input
-// domain, so a 100% threshold passes. `&&` short-circuit and implicit
-// else sites are exercised by the second fn.
 fn reachable_pair_snippet() -> String {
     vcheck_code! {
         #[vcheck]
@@ -44,9 +41,7 @@ test_verify_one_file! {
         => VerifyOutcome::Verifies
 }
 
-// A `requires`-excluded arm: the precondition makes the then-arm dead.
-// Without a threshold the report is informational — it lists the
-// unreached arm but the test passes.
+// Without a threshold, a `requires`-dead arm is reported but passes.
 test_vcheck_one_file! {
     #[test] requires_excluded_arm_is_informational vcheck_code! {
         #[vcheck]
@@ -64,8 +59,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::PassWithCovFuzzReport { harnesses: 1 }
 }
 
-// Same shape with `threshold = 100`: the reporter must FAIL the run,
-// because the spec domain can never reach the then-arm.
+// With `threshold = 100`, a spec-excluded arm fails the run.
 test_vcheck_one_file! {
     #[test] threshold_fails_on_spec_excluded_arm vcheck_code! {
         #[vcheck]
@@ -83,9 +77,6 @@ test_vcheck_one_file! {
     } => HarnessOutcome::FailsHarness
 }
 
-// match arms + a while loop: exact-valued match arms are reachable by
-// the byte-level search (the generator draws the byte directly), and
-// the loop's body-entry site needs any n >= 1.
 test_vcheck_one_file! {
     #[test] match_and_loop_sites vcheck_code! {
         #[vcheck]
@@ -103,9 +94,7 @@ test_vcheck_one_file! {
             }
         }
 
-        // Verus loop-spec clauses (invariant/decreases) are ghost;
-        // the instrumenter strips them from the twin, so this also
-        // pins "invariants don't break the instrumented build".
+        // Loop invariants are stripped from the instrumented twin.
         #[vcheck]
         #[vcheck_cov_fuzz(threshold = 100)]
         fn count_to(n: u8) -> (r: u8)
@@ -123,13 +112,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::PassWithCovFuzzReport { harnesses: 2 }
 }
 
-// SPEC ABLATION: the threshold gates the SPEC-COVERED percentage — an
-// arm only earns credit from executions at least one ensures clause
-// ENGAGES on (its `==>` antecedent chain holds; a non-implication
-// clause engages every execution). Here the `x >= 2` clause is ablated:
-// inputs with x >= 2 still REACH the `_` arm, but no clause speaks
-// about them, so the arm is unspecified — 2/3 covered, and a 100%
-// threshold must fail.
+// Only arms engaged by some ensures clause count, so an ablated clause fails the threshold.
 test_vcheck_one_file! {
     #[test] spec_ablation_fails_threshold vcheck_code! {
         #[vcheck]
@@ -148,8 +131,6 @@ test_vcheck_one_file! {
     } => HarnessOutcome::FailsHarness
 }
 
-// Same ablated spec without a threshold: informational — the report
-// lists the `_` arm as unspecified but the run passes.
 test_vcheck_one_file! {
     #[test] spec_ablation_is_informational_without_threshold vcheck_code! {
         #[vcheck]
@@ -168,15 +149,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::PassWithCovFuzzReport { harnesses: 1 }
 }
 
-// SPEC-FN ANTECEDENT: engagement extraction must survive an antecedent
-// that calls a user spec fn (the idiomatic way to write a rich
-// precondition-of-a-clause; the engagement lowering routes it through
-// the same exec_spec pipeline as the full clause). Informational —
-// the engagement compiling and running is the point. (An INLINE
-// quantified antecedent `(forall|i| ..) ==> Q` is not exercised here:
-// that clause shape doesn't survive the quantifier lift in plain
-// `#[vcheck]` today. Coverage engagement marks it unlowerable and reports
-// reached arms as indeterminate; any configured threshold fails closed.)
+// Engagement extraction survives an antecedent calling a user spec fn.
 test_vcheck_one_file! {
     #[test] spec_fn_antecedent_engagement vcheck_code! {
         spec fn is_empty_seq(s: Seq<u8>) -> bool {
@@ -199,9 +172,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::PassWithCovFuzzReport { harnesses: 1 }
 }
 
-// The full spec restores 100%: all three antecedents partition u8, so
-// every reached arm is spec-covered (this is the `classify` shape from
-// match_and_loop_sites, kept here as the ablation counterpart).
+// Antecedents partitioning u8 make every reached arm spec-covered.
 test_vcheck_one_file! {
     #[test] full_spec_covers_all_arms vcheck_code! {
         #[vcheck]
@@ -221,9 +192,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::PassWithCovFuzzReport { harnesses: 1 }
 }
 
-// `skip` mutes one target (recorded in the report, search not run)
-// while the sibling still runs; a straight-line body is classified as
-// branchless and remains informational without a threshold.
+// `skip` mutes one target; a branchless body stays informational.
 test_vcheck_one_file! {
     #[test] skip_and_straight_line vcheck_code! {
         #[vcheck]
@@ -244,12 +213,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::PassWithCovFuzzReport { harnesses: 2 }
 }
 
-// `#[vcheck_cov_fuzz]` on an assume_specification: the wrapper carries the
-// target-path sentinel, so the target is classified EXTERNAL — no
-// source-level twin exists (the implementation is std's), the report
-// renders an annotated row instead of a bogus "no branch sites", and
-// the run stays informational. The wrapper's regular harness still
-// checks the assumed contract against the real std behavior.
+// An assume_specification target is classified external and reported as such.
 test_vcheck_one_file! {
     #[test] assume_spec_target_is_external vcheck_code! {
         #[vcheck]
@@ -262,9 +226,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::PassWithCovFuzzReport { harnesses: 1 }
 }
 
-// A threshold on an unmeasured external target must FAIL the report —
-// a requested coverage gate must not vacuously pass just because the
-// implementation lives outside the crate.
+// A threshold on an unmeasured external target must not vacuously pass.
 test_vcheck_one_file! {
     #[test] assume_spec_threshold_fails_unmeasured vcheck_code! {
         #[vcheck]
@@ -276,14 +238,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::FailsHarness
 }
 
-// End-to-end external-coverage measurement (dependency-crate tier):
-// the assume_specification targets a LOCAL dependency crate
-// (covext_dep, materialized by the scaffold). Orchestration first records
-// engaged inputs, then rebuilds the dependency with nightly branch
-// instrumentation (without build-std) and replays one exact target profile
-// plus one profile per ensures clause. `threshold = 100` passes only when
-// true LLVM branch-arm evidence exists and both arms are covered. Skips when
-// llvm-tools is absent.
+// Dependency-crate tier: replays engaged inputs against a branch-instrumented local dep.
 test_covext_one_file! {
     #[test] external_dep_measured_via_side_profile vcheck_code! {
         #[vcheck]
@@ -296,10 +251,6 @@ test_covext_one_file! {
     } => HarnessOutcome::PassWithCovFuzzReport { harnesses: 1 }
 }
 
-// External SPEC ABLATION: the engagement recorder keeps exact per-clause
-// input masks. With the `x >= 128` clause ablated, replay only executes
-// covext_dep::classify on x < 128, so one true LLVM branch arm stays unhit
-// and the 100% branch threshold must fail.
 test_covext_one_file! {
     #[test] external_dep_spec_ablation_fails_threshold vcheck_code! {
         #[vcheck]
@@ -311,11 +262,7 @@ test_covext_one_file! {
     } => HarnessOutcome::FailsHarness
 }
 
-// RESULT-DEPENDENT antecedents, full spec: `r == 1 ==> …` can only be
-// decided AFTER the call, which the engagement recorder does exactly
-// (its uninstrumented calls do not pollute side profiles). Both clauses
-// engage their halves of the domain; aggregate replay covers both true
-// branch arms, and each isolated clause profile covers its own arm.
+// Result-dependent antecedents are decided after the call.
 test_covext_one_file! {
     #[test] external_result_dependent_full_spec_passes vcheck_code! {
         #[vcheck]
@@ -328,10 +275,6 @@ test_covext_one_file! {
     } => HarnessOutcome::PassWithCovFuzzReport { harnesses: 1 }
 }
 
-// RESULT-DEPENDENT antecedent, ablated: with `r == 2 ==> …` commented
-// out, only executions returning 1 (x < 128) engage the remaining
-// clause; exact replay never drives x >= 128 through the instrumented
-// dependency, one true branch arm stays unhit, and the threshold fails.
 test_covext_one_file! {
     #[test] external_result_dependent_ablation_fails vcheck_code! {
         #[vcheck]
@@ -343,11 +286,7 @@ test_covext_one_file! {
     } => HarnessOutcome::FailsHarness
 }
 
-// std/core tier: needs nightly + rust-src (`-Z build-std`) and a
-// ~10-minute first build, so it is `#[ignore]`d — run explicitly with
-// `cargo test -p verus_spec_check_test --test cov_fuzz -- --ignored`. The
-// wrapper samples the full u32 domain, so both checked_add arms
-// (overflow and not) are reached with certainty at 256 cases.
+// std tier needs nightly rust-src and a ~10-minute first build; run with `--ignored`.
 test_covext_one_file! {
     #[test]
     #[ignore = "std-tier external coverage: needs nightly + rust-src and a long first build"]
@@ -362,10 +301,7 @@ test_covext_one_file! {
     } => HarnessOutcome::PassWithCovFuzzReport { harnesses: 1 }
 }
 
-// Impl-method target (audit gap: classify captures methods, but every
-// case above is a free fn). Exercises the method twin lowering
-// (`self` -> `self_value` positional param) and the bolero generator
-// path for a sampled user type inside the coverage runner.
+// Method twin lowering (`self` -> `self_value`) and sampled user types.
 test_vcheck_one_file! {
     #[test] impl_method_target vcheck_code! {
         pub struct Counter {
@@ -390,9 +326,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::PassWithCovFuzzReport { harnesses: 1 }
 }
 
-// Generated coverage symbols and result keys use registration IDs rather
-// than bare function names. A free function and method with the same name in
-// one expansion must therefore compile and report independently.
+// Coverage symbols are keyed by registration id, not bare fn name.
 test_vcheck_one_file! {
     #[test] same_named_targets_do_not_collide vcheck_code! {
         #[vcheck]
@@ -417,8 +351,7 @@ test_vcheck_one_file! {
     } => HarnessOutcome::PassWithCovFuzzReport { harnesses: 2 }
 }
 
-// Coverage gates are fail-closed: malformed options must stop compilation
-// instead of silently falling back to an informational report.
+// Malformed coverage options are compile errors, not silent fallbacks.
 test_vcheck_one_file! {
     #[test] cov_fuzz_unknown_option_is_compile_error vcheck_code! {
         #[vcheck]

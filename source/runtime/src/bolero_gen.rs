@@ -1,23 +1,5 @@
-//! Bolero backend generator layer, the `VcheckGen` mirror of [`VcheckStrategy`].
-//!
-//! This module is the bolero-side counterpart to the proptest
-//! [`crate::VcheckStrategy`] trait. Where `VcheckStrategy` produces a
-//! `proptest::Strategy`, [`VcheckGen`] produces a `bolero_generator::ValueGenerator`.
-//! The two layers are kept deliberately parallel so the engine can emit either
-//! `::verus_spec_check::vcheck_strategy::<T>()` or `::verus_spec_check::vcheck_gen::<T>()` from the
-//! same harness-shaping code, selecting the backend per `#[vcheck]`.
-//!
-//! Compiled only under the `bolero` feature (see the crate's `Cargo.toml`).
-//!
-//! ## Edge biasing
-//!
-//! The integer generators reproduce the same edge-biasing rationale as the
-//! proptest impls in [`crate`]: uniform sampling rarely hits `T::MIN`,
-//! `T::MAX`, `0`, `1`, `-1` for wide types, yet that's exactly where
-//! spec-vs-impl mismatches live (e.g. `iN::MIN / -1` overflow). We compose a
-//! selector byte with a uniform sample and route ~40% of draws to an edge
-//! value. Under coverage-guided fuzzing the fuzzer drives the selector byte
-//! itself, so this biasing degrades gracefully to "the fuzzer decides".
+//! Bolero mirror of [`crate::VcheckStrategy`], kept parallel so harness shaping is backend-agnostic.
+//! Integers are edge-biased via a selector byte, which the fuzzer itself drives under coverage guidance.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
@@ -26,33 +8,14 @@ use bolero_generator::prelude::*;
 
 use crate::DEFAULT_COLLECTION_MAX;
 
-/// Bridge trait between `verus_spec_check_*` harnesses and `bolero_generator`. The
-/// bolero-backend analogue of [`crate::VcheckStrategy`]: for every parameter type
-/// in a contract-bearing exec fn the macro emits `vcheck_gen::<T>()` and hands the
-/// resulting generator to `bolero::check!().with_generator(...)`.
-///
-/// Uses a return-position `impl Trait` (RPITIT) so implementations don't have
-/// to name bolero's combinator types (which are deeply nested and unnameable
-/// in practice). `ValueGenerator::Output` is `'static`, so implementers must be
-/// `'static` too — true for every type the engine samples.
+/// RPITIT so impls need not name bolero's unnameable combinator types.
 pub trait VcheckGen: Sized {
-    /// Build the value generator for `Self`.
     fn vcheck_gen() -> impl ValueGenerator<Output = Self>;
 }
 
-/// Convenience function used by the macro-generated bolero harnesses. Mirrors
-/// [`crate::vcheck_strategy`].
 pub fn vcheck_gen<T: VcheckGen>() -> impl ValueGenerator<Output = T> {
     T::vcheck_gen()
 }
-
-// ---------------------------------------------------------------------------
-// Edge-biased integer generators.
-//
-// Selector modulo a fixed total picks between edge values and a uniform draw.
-// Weights mirror the proptest impls closely enough to preserve the intent
-// (heavy weight on MIN / -1 for signed types).
-// ---------------------------------------------------------------------------
 
 macro_rules! impl_unsigned_gen {
     ($($t:ty),* $(,)?) => {
@@ -80,9 +43,7 @@ macro_rules! impl_signed_gen {
         $(
             impl VcheckGen for $t {
                 fn vcheck_gen() -> impl ValueGenerator<Output = Self> {
-                    // Total of 30 buckets: MIN(4) MAX(2) 0(2) 1(2) -1(4)
-                    // MAX-1(2) MIN+1(2) uniform(12). Weights the MIN / -1
-                    // pair heavily, matching the proptest signed impl.
+                    // Heavy weight on MIN and -1, the `iN::MIN / -1` overflow pair.
                     (produce::<u8>(), produce::<$t>()).map_gen(
                         |(sel, raw): (u8, $t)| match sel % 30 {
                             0..=3 => <$t>::MIN,
@@ -104,20 +65,14 @@ macro_rules! impl_signed_gen {
 impl_unsigned_gen!(u8, u16, u32, u64, u128, usize);
 impl_signed_gen!(i8, i16, i32, i64, i128, isize);
 
-// `bool` / `char` / floats: no meaningful "edge" beyond uniform sampling.
-// `produce::<f*>()` already covers the IEEE special values (NaN / inf /
-// subnormals), matching proptest's `any::<f*>()` behavior.
+// `produce::<f*>()` already covers NaN / inf / subnormals.
 impl VcheckGen for bool {
     fn vcheck_gen() -> impl ValueGenerator<Output = Self> {
         produce::<bool>()
     }
 }
 impl VcheckGen for char {
-    // Edge-biased toward UTF-8 encoding boundaries. Uniform `char` sampling
-    // rarely lands exactly on the code points where multi-byte-length or
-    // surrogate-adjacent logic changes, yet those are precisely where UTF-8
-    // spec-vs-impl bugs live. We hit each boundary with non-trivial
-    // probability and fall back to uniform for the rest.
+    // Biased to UTF-8 encoding boundaries, which uniform sampling rarely hits.
     fn vcheck_gen() -> impl ValueGenerator<Output = Self> {
         (produce::<u8>(), produce::<char>()).map_gen(|(sel, raw): (u8, char)| match sel % 16 {
             0 => '\u{0}',      // NUL
@@ -147,29 +102,15 @@ impl VcheckGen for f64 {
     }
 }
 impl VcheckGen for String {
-    // Build from edge-biased `char`s (see `VcheckGen for char`) rather than
-    // bolero's default `String` generator, so sampled strings actually contain
-    // multi-byte scalars and surrogate-adjacent boundaries. This is what makes
-    // UTF-8 specs (`str::is_ascii`, `is_char_boundary`, ...) exercise their
-    // real logic instead of degenerating to the ASCII-only case.
+    // Edge-biased chars so UTF-8 specs see multi-byte scalars, not just ASCII.
     fn vcheck_gen() -> impl ValueGenerator<Output = Self> {
         <Vec<char> as VcheckGen>::vcheck_gen().map_gen(|v: Vec<char>| v.into_iter().collect::<String>())
     }
 }
 
-// ---------------------------------------------------------------------------
-// Collections. Elements are drawn from the recursive `VcheckGen` generator so
-// edge-biasing carries into container contents (e.g. a `Vec<i64>` can contain
-// `i64::MIN`). The base `T: TypeGenerator` bound is required by bolero's
-// collection builder; `.values(...)` overrides the actual element generation.
-// Primitives implement `TypeGenerator` already, and the engine emits it for
-// user types, so the bound is always satisfiable.
-// ---------------------------------------------------------------------------
+// `T: TypeGenerator` is only for bolero's collection builder; `.values(...)` keeps elements edge-biased.
 
-/// Unit: single value, zero bytes. Enables `#[vcheck(T = ())]` container
-/// instantiations, where maximum-length containers are O(1) memory —
-/// the only practical route to length-arithmetic boundaries
-/// (`usize::MAX` in `append`-style growth specs).
+/// Enables `#[vcheck(T = ())]` containers, where `usize::MAX`-length vecs cost O(1) memory.
 impl VcheckGen for () {
     fn vcheck_gen() -> impl ValueGenerator<Output = Self> {
         produce::<u8>().map_gen(|_| ())
@@ -182,12 +123,7 @@ impl<T: VcheckGen + TypeGenerator> VcheckGen for Vec<T> {
             .with()
             .len(0usize..=DEFAULT_COLLECTION_MAX)
             .values(T::vcheck_gen());
-        // Zero-sized, drop-free element types additionally sample
-        // length-boundary vecs (mirrors the proptest strategy; see
-        // `crate::zst_vec_with_len`). A selector byte routes between
-        // the ordinary small vec and one of the boundary lengths, so a
-        // pair of independently drawn ZST vecs frequently crosses
-        // usize::MAX combined length.
+        // ZST vecs also sample boundary lengths so pairs cross `usize::MAX` combined length.
         (produce::<u8>(), base).map_gen(|(selector, small): (u8, Vec<T>)| {
             if std::mem::size_of::<T>() != 0 || std::mem::needs_drop::<T>() || small.is_empty() {
                 return small;
@@ -201,8 +137,7 @@ impl<T: VcheckGen + TypeGenerator> VcheckGen for Vec<T> {
             match selector % 8 {
                 s if (s as usize) < boundary.len() => {
                     let mut out = small;
-                    // Safety: zero-sized, drop-free T with existing
-                    // witnesses; ZST Vec capacity is usize::MAX.
+                    // SAFETY: zero-sized, drop-free T with existing witnesses; ZST Vec capacity is usize::MAX.
                     unsafe { out.set_len(boundary[s as usize]) };
                     out
                 }
@@ -214,11 +149,7 @@ impl<T: VcheckGen + TypeGenerator> VcheckGen for Vec<T> {
 
 impl<T: VcheckGen + TypeGenerator + 'static> VcheckGen for VecDeque<T> {
     fn vcheck_gen() -> impl ValueGenerator<Output = Self> {
-        // Exercise both physical representations. `VecDeque::from` starts at
-        // head zero (contiguous). For the wrapped case, advance the head just
-        // beyond the final contiguous start position; moving owned elements
-        // needs no `Clone` bound. The logical sequence is rotated, which is
-        // harmless because the generated element order is unconstrained.
+        // Exercise both contiguous and wrapped layouts; the rotation is harmless since order is arbitrary.
         (<Vec<T> as VcheckGen>::vcheck_gen(), produce::<bool>()).map_gen(
             |(values, wrapped): (Vec<T>, bool)| {
                 let mut deque = VecDeque::from(values);
@@ -238,8 +169,6 @@ impl<T: VcheckGen + TypeGenerator + 'static> VcheckGen for VecDeque<T> {
     }
 }
 
-/// `Box<T>`: generate the payload, box it. Mirrors the proptest-side
-/// `VcheckStrategy for Box<T>`.
 impl<T: VcheckGen + 'static> VcheckGen for Box<T> {
     fn vcheck_gen() -> impl ValueGenerator<Output = Self> {
         T::vcheck_gen().map_gen(Box::new)
@@ -312,16 +241,7 @@ where
     }
 }
 
-// ---------------------------------------------------------------------------
-// ExecMultiset<T> inner-shape helper. The bolero mirror of
-// [`crate::multiset_inner_strategy`]. Produces a `HashMap<T, usize>` whose
-// counts are bounded by `count_max`, from which the macro bootstraps an
-// `ExecMultiset<T>` without this crate having to know the vstd type.
-// ---------------------------------------------------------------------------
-
-/// Build a generator producing an `ExecMultiset`-shaped `HashMap<T, usize>`
-/// with counts bounded by `count_max`. Mirrors
-/// [`crate::multiset_inner_strategy`] for the bolero backend.
+/// `ExecMultiset` contents as a `HashMap`, so this crate need not know the vstd type.
 pub fn multiset_inner_gen<T>(count_max: u32) -> impl ValueGenerator<Output = HashMap<T, usize>>
 where
     T: VcheckGen + TypeGenerator + Eq + Hash,
@@ -448,8 +368,6 @@ mod tests {
         }
     }
 
-    // Every unsigned width must be able to produce MIN and MAX (the edge
-    // values uniform sampling misses for wide types).
     macro_rules! unsigned_edge_test {
         ($name:ident, $t:ty) => {
             #[test]
@@ -472,8 +390,6 @@ mod tests {
     unsigned_edge_test!(edge_u128, u128);
     unsigned_edge_test!(edge_usize, usize);
 
-    // Every signed width must reach MIN and -1 (the `iN::MIN / -1` overflow
-    // pair is the canonical spec-vs-impl mismatch).
     macro_rules! signed_edge_test {
         ($name:ident, $t:ty) => {
             #[test]
@@ -542,9 +458,6 @@ mod tests {
         assert!(saw_nonempty, "only empty strings generated");
     }
 
-    // Nested collections: the `T: VcheckGen + TypeGenerator` bound composes, so
-    // `Vec<Option<_>>`, `Vec<Vec<_>>`, and `Option<Vec<_>>` all work and honor
-    // the element bounds.
     #[test]
     fn nested_vec_of_option_generates_variants() {
         let g = vcheck_gen::<Vec<Option<u8>>>();
@@ -596,12 +509,10 @@ mod tests {
         assert!(some && none);
     }
 
-    // The free `vcheck_gen::<T>()` fn must be equivalent to `T::vcheck_gen()`.
     #[test]
     fn free_vcheck_gen_matches_trait_method() {
         let via_fn = vcheck_gen::<u32>();
         let via_trait = <u32 as VcheckGen>::vcheck_gen();
-        // Same seed -> same value (both are the identical edge-biased gen).
         for s in seeds().take(200) {
             assert_eq!(sample(&via_fn, s), sample(&via_trait, s));
         }

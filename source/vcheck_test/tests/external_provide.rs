@@ -8,8 +8,7 @@ fn provide_snippet() -> String {
         use verus_spec_check_vstd_ext::*;
         use vstd::prelude::*;
 
-        // Block 1: a separate preprocessing pass exporting only a spec
-        // fn. Same module, so the contract below can name it directly.
+        // Separate block so the spec fn is external to the #[vcheck] pass.
         verus! {
 
         pub open spec fn is_sorted(s: Seq<i64>) -> bool {
@@ -20,8 +19,6 @@ fn provide_snippet() -> String {
 
         verus! {
 
-        // The trusted exec twin of the external spec fn. Ordinary exec
-        // Rust over the lowered (&[i64]) form.
         external_vcheck_provide! {
             fn is_sorted(s: Seq<i64>) -> bool {
                 let mut i = 0;
@@ -64,8 +61,6 @@ test_verify_one_file! {
         => VerifyOutcome::Verifies
 }
 
-// The provided companion is the ground truth, so a buggy body must be
-// caught.
 test_vcheck_one_file! {
     #[test] buggy_body_vs_external_companion_is_caught vcheck_code_raw! {
         #![allow(unused_imports)]
