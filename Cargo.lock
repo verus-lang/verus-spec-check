@@ -613,15 +613,15 @@ checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
 name = "verus_builtin"
-version = "0.0.0-2026-11-22-0344"
+version = "0.0.0-2026-12-13-1030"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd4bce6a5fe5fb9bfca2949a689a7b92e80d35f50e2ba3e9ba87dfb63f2337e1"
+checksum = "5d8caed637b4eab7cfa50bd80efb336a77b867f76ccd2ac733c6597e49c2bc46"
 
 [[package]]
 name = "verus_builtin_macros"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b7ef02e15f48b4bbf69d20e5dfff51136d2dcab796246232ba033e38313e2c0"
+checksum = "83218c60f867d71850c7c425ad6e401354c8c9a56c93603bb428767a634a88cb"
 dependencies = [
  "convert_case",
  "proc-macro2",
@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "verus_spec_check"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 dependencies = [
  "verus_spec_check_macros",
  "verus_spec_check_runtime",
@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "verus_spec_check_assert"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "verus_spec_check_attr"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "verus_spec_check_engine"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "verus_spec_check_expand"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "verus_spec_check_external_provide"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "verus_spec_check_instrument"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -719,14 +719,14 @@ dependencies = [
 
 [[package]]
 name = "verus_spec_check_macros"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 dependencies = [
  "verus_spec_check_engine",
 ]
 
 [[package]]
 name = "verus_spec_check_mutator"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "verus_spec_check_runtime"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 dependencies = [
  "bolero",
  "bolero-generator",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "verus_spec_check_syntax"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -758,11 +758,11 @@ dependencies = [
 
 [[package]]
 name = "verus_spec_check_test"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 
 [[package]]
 name = "verus_spec_check_vstd_ext"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 dependencies = [
  "verus_builtin",
  "verus_builtin_macros",
@@ -794,9 +794,9 @@ dependencies = [
 
 [[package]]
 name = "vstd"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cf92f9ef2160524aa16566d7c36ab966ff9fb4fa4b4f47019842adbbfc13d15"
+checksum = "02c4e556607e543f9078e98d8bbac646b2bfb7944fda9228e6f845917c75b9b1"
 dependencies = [
  "verus_builtin",
  "verus_builtin_macros",
