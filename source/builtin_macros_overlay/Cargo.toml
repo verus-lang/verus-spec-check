@@ -1,4 +1,4 @@
-# THIS FILE IS DERIVED from upstream verus_builtin_macros 0.0.0-2026-12-06-0432's
+# THIS FILE IS DERIVED from upstream verus_builtin_macros 0.0.0-2026-12-13-1030's
 # manifest by tools/release/overlay-resync.sh. Do not edit by hand:
 # re-run the resync. Overlay delta: build.rs wiring, the
 # contrib-hooks feature (if pre-seam) as a default feature,
@@ -17,7 +17,7 @@
 [package]
 edition = "2018"
 name = "verus_builtin_macros"
-version = "0.0.0-2026-12-06-0432"
+version = "0.0.0-2026-12-13-1030"
 build = "build.rs"
 autolib = false
 autobins = false
