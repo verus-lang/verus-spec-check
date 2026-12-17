@@ -779,6 +779,7 @@ contract reaches `{name}`, and the instantiation will be inherited automatically
             stamp_miri_mode_sentinel_item(&mut item);
             stamp_backend_sentinel_item(&mut item);
             stamp_bolero_mode_sentinel_item(&mut item);
+            stamp_kani_options_sentinel_item(&mut item);
             if inline_assert_only_idxs.contains(&i) {
                 stamp_skip_regular_harness_on_attrs(item_attrs_mut(&mut item));
             }
@@ -790,6 +791,7 @@ contract reaches `{name}`, and the instantiation will be inherited automatically
                         stamp_miri_mode_sentinel_impl_fn(f);
                         stamp_backend_sentinel_impl_fn(f);
                         stamp_bolero_mode_sentinel_impl_fn(f);
+                        stamp_kani_options_sentinel_impl_fn(f);
                         if inline_assert_only_impl_methods.contains(&(i, mi)) {
                             stamp_skip_regular_harness_on_attrs(Some(&mut f.attrs));
                         }

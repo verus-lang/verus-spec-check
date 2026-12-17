@@ -542,7 +542,7 @@ fn assert_harness_outcome(case: &str, dir: &PathBuf, out: &Output, outcome: Harn
     }
 }
 
-/// Only tier exercising `requires` -> `kani::assume` and the i128 spec-int model; skips without cargo-kani.
+/// Only tier exercising `requires` -> `kani::assume` and the 256-bit spec-int model; skips without cargo-kani.
 pub fn run_kani_case(case: &str, code: &str, outcome: KaniOutcome) {
     if let Err(why) = kani_toolchain_status() {
         eprintln!(
