@@ -534,6 +534,12 @@ pub fn __vcheck_iter_remaining<'a, T>(state: (i64, &'a [T])) -> &'a [T] {
     &state.1[state.0 as usize..]
 }
 
+// `IteratorSpec::produces()`: a fully drained iterator produced every remaining item.
+#[doc(hidden)]
+pub fn __vcheck_iter_produces<T>(remaining: &[T]) -> Vec<bool> {
+    vec![true; remaining.len()]
+}
+
 // Returns a new value, unlike the in-place `Vec::reverse` it shadows.
 #[doc(hidden)]
 pub fn __vcheck_seq_reverse<T>(mut v: Vec<T>) -> Vec<T> {

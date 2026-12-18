@@ -26,6 +26,8 @@ pub struct ClauseTables {
     pub map_set_shaped_idents: HashMap<String, MapSetKind>,
     /// `call_ensures` on these lowers to `.models(..)`; `call_requires` to `true`.
     pub sampled_pred_idents: HashSet<String>,
+    /// Iterator params' `remaining()`; like `param_call_form`, it reads the post-call state in ensures.
+    pub remaining_form: HashMap<String, TokenStream2>,
 }
 
 pub struct ContractRewriter<'a> {
@@ -96,6 +98,18 @@ impl<'a> ContractRewriter<'a> {
                 }
                 None
             }
+        }
+    }
+
+    /// `remaining()` of an iterator param: `old(<id>)` reads the sampled `(cursor, order)` view.
+    fn iter_remaining_form(&self, receiver: &Expr) -> Option<TokenStream2> {
+        let name = ident_of_expr(receiver)?;
+        match name.strip_prefix("__vcheck_pre_") {
+            Some(param) if self.tables.remaining_form.contains_key(param) => {
+                let pre = &self.tables.pre_view_for[param];
+                Some(quote! { ::verus_spec_check::__vcheck_iter_remaining(#pre) })
+            }
+            _ => self.tables.remaining_form.get(&name).cloned(),
         }
     }
 
@@ -301,22 +315,10 @@ impl<'a> VisitMut for ContractRewriter<'a> {
             let inner = (*f.arg).clone();
             *expr = inner;
         }
-        // vstd `IteratorSpec` remaining-elements idiom; must match before `old(..)` normalization
+        // `Seq<&T>::unref()`: runtime sequences already hold the referents
         if let Expr::MethodCall(unref_mc) = expr {
             if unref_mc.method == "unref" && unref_mc.args.is_empty() {
-                if let Expr::MethodCall(rem_mc) = unref_mc.receiver.as_ref() {
-                    if rem_mc.method == "remaining" && rem_mc.args.is_empty() {
-                        if let Some(name) = old_call_ident_through_wrappers(&rem_mc.receiver) {
-                            if let Some(pre) = self.tables.pre_view_for.get(&name) {
-                                let p = pre.clone();
-                                *expr = verus_syn::parse_quote! {
-                                    &((#p).1)[((#p).0) as usize..]
-                                };
-                                return;
-                            }
-                        }
-                    }
-                }
+                *expr = (*unref_mc.receiver).clone();
             }
         }
         // full-key-sequence idiom; audited-unsound specs use it, so lowering exposes counterexamples
@@ -572,26 +574,20 @@ impl<'a> VisitMut for ContractRewriter<'a> {
             return;
         }
 
-        // iterator params are sampled as `(cursor, order)`; lower to the suffix at the cursor
-        if let Expr::MethodCall(unref_call) = expr {
-            if unref_call.method == "unref" && unref_call.args.is_empty() {
-                if let Expr::MethodCall(remaining_call) = unref_call.receiver.as_ref() {
-                    if remaining_call.method == "remaining" && remaining_call.args.is_empty() {
-                        let mut state = (*remaining_call.receiver).clone();
-                        // iterator pre-state lives in `pre_view_for`, not a `__vcheck_pre_<id>` local
-                        if let Some(name) = ident_of_expr(&state) {
-                            if let Some(param) = name.strip_prefix("__vcheck_pre_") {
-                                if let Some(pre) = self.tables.pre_view_for.get(param) {
-                                    state = verus_syn::parse2(pre.clone())
-                                        .expect("iterator pre-view expression");
-                                }
-                            }
-                        }
-                        *expr = verus_syn::parse_quote! {
-                            ::verus_spec_check::__vcheck_iter_remaining(#state)
-                        };
-                        return;
+        // prophetic `IteratorSpec` fns: every remaining item was produced once the iterator drained
+        if let Expr::MethodCall(mc) = expr {
+            if let Some(remaining) = self.iter_remaining_form(&mc.receiver) {
+                let lowered = match mc.method.to_string().as_str() {
+                    "remaining" => Some(remaining),
+                    "produces" => {
+                        Some(quote! { ::verus_spec_check::__vcheck_iter_produces(#remaining) })
                     }
+                    "obeys_prophetic_iter_laws" => Some(quote! { true }),
+                    _ => None,
+                };
+                if let Some(lowered) = lowered {
+                    *expr = verus_syn::parse2(lowered).expect("iterator prophecy lowering");
+                    return;
                 }
             }
         }
@@ -1317,6 +1313,13 @@ impl<'a> VisitMut for ContractRewriter<'a> {
                     let n = lower_index_operand(&mc.args[0]);
                     let new: Expr = verus_syn::parse_quote! {
                         &(#receiver)[#n..]
+                    };
+                    *expr = new;
+                    return;
+                }
+                "drop_first" if mc.args.is_empty() => {
+                    let new: Expr = verus_syn::parse_quote! {
+                        &(#receiver)[1..]
                     };
                     *expr = new;
                     return;

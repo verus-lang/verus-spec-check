@@ -716,6 +716,9 @@ the return value to be a sample-able runtime value.",
         if let Some(snap) = shape.pre_call_view_snapshot(id) {
             tables.pre_view_for.insert(id.to_string(), snap);
         }
+        if let Some(remaining) = shape.remaining_form(id) {
+            tables.remaining_form.insert(id.to_string(), remaining);
+        }
         let inner: &ParamShape = match shape {
             ParamShape::MutRef(i) => i.as_ref(),
             other => other,
@@ -990,6 +993,12 @@ from uninitialized memory."
             });
         }
     }
+    post_call_bindings.extend(
+        param_idents
+            .iter()
+            .zip(param_shapes.iter())
+            .filter_map(|(id, shape)| shape.prophecy_resolution_let(id)),
+    );
 
     // Reject vacuous ensures lowerings (empty, literal, or tautological) that would pass silently.
     let wrapper_body_call: Option<TokenStream2> = extract_wrapper_body_call(target);

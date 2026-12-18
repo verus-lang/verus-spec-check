@@ -536,6 +536,7 @@ impl ParamShape {
             let c = format_ident!("__vcheck_iter_c_{}", harness_ident);
             let cur = format_ident!("__vcheck_iter_cur_{}", harness_ident);
             let order = format_ident!("__vcheck_iter_order_{}", harness_ident);
+            let rest = iter_rest_ident(harness_ident);
             let t = elem.harness_type();
             let collect_order = match kind {
                 IterKind::SliceIter | IterKind::HashSetIter => {
@@ -551,6 +552,7 @@ impl ParamShape {
                 } else {
                     #harness_ident.1 % (#order.len() + 1)
                 };
+                let #rest: ::std::vec::Vec<#t> = #order[#cur..].to_vec();
             });
         }
         let inner = match self {
@@ -568,6 +570,28 @@ impl ParamShape {
         Some(quote! {
             let #snap = #harness_ident.clone();
         })
+    }
+
+    /// Post-call `let` resolving an iterator's `remaining()` prophecy by draining it, like a returned borrow.
+    pub fn prophecy_resolution_let(&self, harness_ident: &Ident) -> Option<TokenStream2> {
+        let ParamShape::IterState { elem, .. } = self else {
+            return None;
+        };
+        let it = format_ident!("__vcheck_it_{}", harness_ident);
+        let rest = iter_rest_ident(harness_ident);
+        let t = elem.harness_type();
+        Some(quote! {
+            let #rest: ::std::vec::Vec<#t> = #it.cloned().collect();
+        })
+    }
+
+    /// Contract form of `<id>.remaining()`: the sampled suffix pre-call, the resolved prophecy post-call.
+    pub fn remaining_form(&self, harness_ident: &Ident) -> Option<TokenStream2> {
+        let ParamShape::IterState { .. } = self else {
+            return None;
+        };
+        let rest = iter_rest_ident(harness_ident);
+        Some(quote! { #rest.as_slice() })
     }
 
     /// Spec-side view type for synthesised helper spec fns; unqualified so the engine recognises `Seq`/`Map`/etc.
@@ -788,6 +812,9 @@ pub fn resource_guard_ident(perm: &Ident) -> Ident {
 }
 pub fn resource_post_model_ident(perm: &Ident) -> Ident {
     format_ident!("__vcheck_post_model_{}", perm)
+}
+fn iter_rest_ident(iter: &Ident) -> Ident {
+    format_ident!("__vcheck_iter_rest_{}", iter)
 }
 
 /// `impl Fn(&T) -> bool` to classified `T`; `None` if not that shape, `Some(Err)` if `T` is unsupported.
