@@ -149,7 +149,7 @@ verus! {
 }
 ```
 
-### Prophetic iterator specs
+### Prophetic specifications
 `&mut` iterator parameters (`slice::Iter`, `hash_set::Iter`, `hash_map::Keys`) may be
 specified with vstd's [prophetic](https://verus-lang.github.io/verus/guide/reference-attributes.html#verifierprophetic)
 `IteratorSpec` functions. Like a `&mut` borrow, the prophecy is resolved after the call:
