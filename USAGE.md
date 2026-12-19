@@ -150,10 +150,10 @@ verus! {
 ```
 
 ### Prophetic specifications
-`&mut` iterator parameters (`slice::Iter`, `hash_set::Iter`, `hash_map::Keys`) may be
-specified with vstd's [prophetic](https://verus-lang.github.io/verus/guide/reference-attributes.html#verifierprophetic)
-`IteratorSpec` functions. Like a `&mut` borrow, the prophecy is resolved after the call:
-the harness drains the iterator to learn `final(it).remaining()`.
+Std collection iterators, whether parameters or returns, may be specified with vstd's
+[prophetic](https://verus-lang.github.io/verus/guide/reference-attributes.html#verifierprophetic)
+`IteratorSpec` functions. Like a `&mut` borrow, the prophecy is resolved after the call,
+by draining the iterator.
 
 ```rust
 verus! {
@@ -170,9 +170,6 @@ verus! {
     }
 }
 ```
-
-`remaining()`, `produces()`, and `obeys_prophetic_iter_laws()` are supported;
-`decrease()` and `peek()` are not.
 
 ### Proof fns and Axioms
 verus-spec-check is able to generate property-based tests for Verus proof fns and axiom fns, through instantiating a no-op intermediate 
@@ -613,6 +610,6 @@ clause level when the receiver is `final(perm)`.)
 - there is no support for testing loop invariants, currently. 
 - `verus-spec-check` does not yet support traits specified with 
   `external_trait_specification`, e.g. `verus::vstd::std_specs::iter`
-- prophetic specifications are only supported on `&mut` iterator parameters
-  (see "Prophetic iterator specs"); owned and returned iterators are not yet supported.
+- prophetic specifications support only `remaining()`, `produces()`, and
+  `obeys_prophetic_iter_laws()` on std collection iterators (not adapters like `map`).
 - `verus-spec-check` does not yet support asynchronous and dynamic types

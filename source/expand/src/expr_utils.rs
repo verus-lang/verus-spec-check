@@ -233,6 +233,10 @@ impl<'a> ContractRewriter<'a> {
                 // element-wise deep_view isn't wired up, so `ret.0.deep_view()` fails
                 verus_syn::parse_quote_spanned! { ret_ident.span() => #ret_ident }
             }
+            // drained right after the call, so the cursor is back at the start
+            ReturnShape::Iter => {
+                verus_syn::parse_quote_spanned! { ret_ident.span() => (0i64, #ret_ident.as_slice()) }
+            }
         }
     }
 }

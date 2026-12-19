@@ -41,20 +41,114 @@ pub enum ParamShape {
         tier: ResourceTier,
     },
     PredFn(ParamElem),
-    /// `&mut` std iterator, sampled as `(collection, cursor)` and advanced `cursor % (len+1)` steps.
+    /// Owned or `&mut` std iterator, sampled as `(collection, cursor)` and advanced `cursor % (len+1)` steps.
     IterState {
         kind: IterKind,
         elem: ParamElem,
         val_elem: Option<ParamElem>,
+        by_mut: bool,
     },
 }
 
+/// A std collection iterator: `<source>.<yields method>()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IterKind {
-    SliceIter,
-    HashSetIter,
-    /// `hash_map::Keys<'a, K, V>`, container `HashMap<K, V>`.
-    HashMapKeys,
+pub struct IterKind {
+    source: IterSource,
+    yields: IterYield,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IterSource {
+    Vec,
+    VecDeque,
+    HashSet,
+    BTreeSet,
+    HashMap,
+    BTreeMap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IterYield {
+    /// `iter()`; maps yield `(&K, &V)`.
+    Refs,
+    /// `into_iter()`; maps yield `(K, V)`.
+    Owned,
+    Keys,
+    Values,
+}
+
+impl IterKind {
+    /// By `<module>::<Name>`; a bare `Iter`/`IntoIter`/`Keys` means the slice/vec/hash_map one.
+    fn recognize(path: &verus_syn::Path) -> Option<Self> {
+        let mut rev = path.segments.iter().rev().map(|s| s.ident.to_string());
+        let name = rev.next()?;
+        let module = rev.next();
+        let (source, yields) = match (module.as_deref().unwrap_or(""), name.as_str()) {
+            ("" | "slice", "Iter") => (IterSource::Vec, IterYield::Refs),
+            ("" | "vec", "IntoIter") => (IterSource::Vec, IterYield::Owned),
+            ("vec_deque", "Iter") => (IterSource::VecDeque, IterYield::Refs),
+            ("vec_deque", "IntoIter") => (IterSource::VecDeque, IterYield::Owned),
+            ("hash_set", "Iter") => (IterSource::HashSet, IterYield::Refs),
+            ("hash_set", "IntoIter") => (IterSource::HashSet, IterYield::Owned),
+            ("btree_set", "Iter") => (IterSource::BTreeSet, IterYield::Refs),
+            ("btree_set", "IntoIter") => (IterSource::BTreeSet, IterYield::Owned),
+            ("hash_map", "Iter") => (IterSource::HashMap, IterYield::Refs),
+            ("hash_map", "IntoIter") => (IterSource::HashMap, IterYield::Owned),
+            ("" | "hash_map", "Keys") => (IterSource::HashMap, IterYield::Keys),
+            ("hash_map", "Values") => (IterSource::HashMap, IterYield::Values),
+            ("btree_map", "Iter") => (IterSource::BTreeMap, IterYield::Refs),
+            ("btree_map", "IntoIter") => (IterSource::BTreeMap, IterYield::Owned),
+            ("btree_map", "Keys") => (IterSource::BTreeMap, IterYield::Keys),
+            ("btree_map", "Values") => (IterSource::BTreeMap, IterYield::Values),
+            _ => return None,
+        };
+        Some(IterKind { source, yields })
+    }
+
+    fn is_map(&self) -> bool {
+        matches!(self.source, IterSource::HashMap | IterSource::BTreeMap)
+    }
+
+    /// Source collection over `elem`, or a map from `elem` to `val_elem`.
+    fn container_type(&self, elem: &ParamElem, val_elem: Option<&ParamElem>) -> TokenStream2 {
+        let (k, v) = (elem.harness_type(), val_elem.map(ParamElem::harness_type));
+        match self.source {
+            IterSource::Vec => quote! { ::std::vec::Vec<#k> },
+            IterSource::VecDeque => quote! { ::std::collections::VecDeque<#k> },
+            IterSource::HashSet => quote! { ::std::collections::HashSet<#k> },
+            IterSource::BTreeSet => quote! { ::std::collections::BTreeSet<#k> },
+            IterSource::HashMap => quote! { ::std::collections::HashMap<#k, #v> },
+            IterSource::BTreeMap => quote! { ::std::collections::BTreeMap<#k, #v> },
+        }
+    }
+
+    fn item_type(&self, elem: &ParamElem, val_elem: Option<&ParamElem>) -> TokenStream2 {
+        let (k, v) = (elem.harness_type(), val_elem.map(ParamElem::harness_type));
+        match self.yields {
+            IterYield::Keys => k,
+            IterYield::Values => quote! { #v },
+            _ if self.is_map() => quote! { (#k, #v) },
+            _ => k,
+        }
+    }
+
+    fn make_iter(&self, c: &Ident) -> TokenStream2 {
+        match self.yields {
+            IterYield::Refs => quote! { #c.iter() },
+            IterYield::Owned => quote! { #c.clone().into_iter() },
+            IterYield::Keys => quote! { #c.keys() },
+            IterYield::Values => quote! { #c.values() },
+        }
+    }
+
+    /// `it`'s items as owned values, matching `item_type`.
+    fn owned_items(&self, it: TokenStream2) -> TokenStream2 {
+        match self.yields {
+            IterYield::Owned => it,
+            IterYield::Refs if self.is_map() => quote! { #it.map(|(k, v)| (k.clone(), v.clone())) },
+            _ => quote! { #it.cloned() },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,21 +262,10 @@ impl ParamShape {
                 kind,
                 elem,
                 val_elem,
+                ..
             } => {
-                let t = elem.harness_type();
-                match kind {
-                    IterKind::SliceIter => quote! { (::std::vec::Vec<#t>, usize) },
-                    IterKind::HashSetIter => {
-                        quote! { (::std::collections::HashSet<#t>, usize) }
-                    }
-                    IterKind::HashMapKeys => {
-                        let v = val_elem
-                            .as_ref()
-                            .expect("Keys carries a value elem")
-                            .harness_type();
-                        quote! { (::std::collections::HashMap<#t, #v>, usize) }
-                    }
-                }
+                let c = kind.container_type(elem, val_elem.as_ref());
+                quote! { (#c, usize) }
             }
         }
     }
@@ -289,10 +372,7 @@ impl ParamShape {
                 let c = format_ident!("__vcheck_iter_c_{}", harness_ident);
                 let cur = format_ident!("__vcheck_iter_cur_{}", harness_ident);
                 let bound = format_ident!("__vcheck_it_{}", harness_ident);
-                let make_iter = match kind {
-                    IterKind::SliceIter | IterKind::HashSetIter => quote! { #c.iter() },
-                    IterKind::HashMapKeys => quote! { #c.keys() },
-                };
+                let make_iter = kind.make_iter(&c);
                 let stmt = quote! {
                     let mut #bound = #make_iter;
                     for _ in 0..#cur {
@@ -410,7 +490,8 @@ impl ParamShape {
             {
                 quote! { &mut #b }
             }
-            (ParamShape::IterState { .. }, Some(b)) => quote! { &mut #b },
+            (ParamShape::IterState { by_mut: true, .. }, Some(b)) => quote! { &mut #b },
+            (ParamShape::IterState { by_mut: false, .. }, Some(b)) => quote! { #b },
             _ => self.arg_for_real_call(harness_ident),
         }
     }
@@ -532,27 +613,30 @@ impl ParamShape {
             });
         }
         // Order materialized once (stable, so the later live iterator matches); before requires filters.
-        if let ParamShape::IterState { kind, elem, .. } = self {
+        if let ParamShape::IterState {
+            kind,
+            elem,
+            val_elem,
+            ..
+        } = self
+        {
             let c = format_ident!("__vcheck_iter_c_{}", harness_ident);
             let cur = format_ident!("__vcheck_iter_cur_{}", harness_ident);
             let order = format_ident!("__vcheck_iter_order_{}", harness_ident);
-            let rest = iter_rest_ident(harness_ident);
-            let t = elem.harness_type();
-            let collect_order = match kind {
-                IterKind::SliceIter | IterKind::HashSetIter => {
-                    quote! { #c.iter().cloned().collect() }
-                }
-                IterKind::HashMapKeys => quote! { #c.keys().cloned().collect() },
-            };
+            let (rest, pre_rest) = iter_rest_idents(harness_ident);
+            let t = kind.item_type(elem, val_elem.as_ref());
+            let make_iter = kind.make_iter(&c);
+            let items = kind.owned_items(make_iter.clone());
             return Some(quote! {
                 let #c = #harness_ident.0.clone();
-                let #order: ::std::vec::Vec<#t> = #collect_order;
+                let #order: ::std::vec::Vec<#t> = #items.collect();
                 let #cur: usize = if #order.len() == 0 {
                     0
                 } else {
                     #harness_ident.1 % (#order.len() + 1)
                 };
-                let #rest: ::std::vec::Vec<#t> = #order[#cur..].to_vec();
+                let #pre_rest: ::std::vec::Vec<_> = #make_iter.skip(#cur).collect();
+                let #rest = #pre_rest.clone();
             });
         }
         let inner = match self {
@@ -574,24 +658,23 @@ impl ParamShape {
 
     /// Post-call `let` resolving an iterator's `remaining()` prophecy by draining it, like a returned borrow.
     pub fn prophecy_resolution_let(&self, harness_ident: &Ident) -> Option<TokenStream2> {
-        let ParamShape::IterState { elem, .. } = self else {
+        let ParamShape::IterState { by_mut: true, .. } = self else {
             return None;
         };
         let it = format_ident!("__vcheck_it_{}", harness_ident);
-        let rest = iter_rest_ident(harness_ident);
-        let t = elem.harness_type();
+        let (rest, _) = iter_rest_idents(harness_ident);
         Some(quote! {
-            let #rest: ::std::vec::Vec<#t> = #it.cloned().collect();
+            let #rest: ::std::vec::Vec<_> = #it.collect();
         })
     }
 
-    /// Contract form of `<id>.remaining()`: the sampled suffix pre-call, the resolved prophecy post-call.
-    pub fn remaining_form(&self, harness_ident: &Ident) -> Option<TokenStream2> {
+    /// Contract forms of `<id>.remaining()` (the resolved prophecy post-call) and `old(<id>).remaining()`.
+    pub fn remaining_forms(&self, harness_ident: &Ident) -> Option<(TokenStream2, TokenStream2)> {
         let ParamShape::IterState { .. } = self else {
             return None;
         };
-        let rest = iter_rest_ident(harness_ident);
-        Some(quote! { #rest.as_slice() })
+        let (rest, pre_rest) = iter_rest_idents(harness_ident);
+        Some((quote! { #rest.as_slice() }, quote! { #pre_rest.as_slice() }))
     }
 
     /// Spec-side view type for synthesised helper spec fns; unqualified so the engine recognises `Seq`/`Map`/etc.
@@ -649,9 +732,14 @@ impl ParamShape {
             ParamShape::ResourceHandle { .. } => quote! { () },
             // No spec value for a closure; unit keeps synthetic signatures well-formed.
             ParamShape::PredFn(_) => quote! { () },
-            ParamShape::IterState { elem, .. } => {
-                let inner = elem.spec_type();
-                quote! { (int, Seq<#inner>) }
+            ParamShape::IterState {
+                kind,
+                elem,
+                val_elem,
+                ..
+            } => {
+                let item = kind.item_type(elem, val_elem.as_ref());
+                quote! { (int, Seq<#item>) }
             }
         }
     }
@@ -813,8 +901,12 @@ pub fn resource_guard_ident(perm: &Ident) -> Ident {
 pub fn resource_post_model_ident(perm: &Ident) -> Ident {
     format_ident!("__vcheck_post_model_{}", perm)
 }
-fn iter_rest_ident(iter: &Ident) -> Ident {
-    format_ident!("__vcheck_iter_rest_{}", iter)
+/// Items left in an iterator: live, and as of the call.
+fn iter_rest_idents(iter: &Ident) -> (Ident, Ident) {
+    (
+        format_ident!("__vcheck_iter_rest_{}", iter),
+        format_ident!("__vcheck_iter_pre_rest_{}", iter),
+    )
 }
 
 /// `impl Fn(&T) -> bool` to classified `T`; `None` if not that shape, `Some(Err)` if `T` is unsupported.
@@ -921,53 +1013,8 @@ pub fn classify_param_type(ty: &Type, user_types: &HashSet<String>) -> Result<Pa
                         arr.len.clone(),
                     ))));
                 }
-                // A bare `Iter` defaults to the slice iterator; qualify it for set iterators.
-                if let Type::Path(tp) = type_ref.elem.as_ref() {
-                    if tp.qself.is_none() && !tp.path.segments.is_empty() {
-                        let seg = tp.path.segments.last().unwrap();
-                        let last = seg.ident.to_string();
-                        let path_text: Vec<String> = tp
-                            .path
-                            .segments
-                            .iter()
-                            .map(|s| s.ident.to_string())
-                            .collect();
-                        if last == "Iter" || last == "Keys" {
-                            let mut type_args = match &seg.arguments {
-                                PathArguments::AngleBracketed(ab) => ab
-                                    .args
-                                    .iter()
-                                    .filter_map(|a| match a {
-                                        GenericArgument::Type(t) => Some(t),
-                                        _ => None,
-                                    })
-                                    .collect::<Vec<_>>(),
-                                _ => Vec::new(),
-                            };
-                            if last == "Keys" && type_args.len() == 2 {
-                                let k = classify_param_elem(type_args.remove(0), user_types)?;
-                                let v = classify_param_elem(type_args.remove(0), user_types)?;
-                                return Ok(ParamShape::IterState {
-                                    kind: IterKind::HashMapKeys,
-                                    elem: k,
-                                    val_elem: Some(v),
-                                });
-                            }
-                            if last == "Iter" && type_args.len() == 1 {
-                                let elem = classify_param_elem(type_args.remove(0), user_types)?;
-                                let kind = if path_text.iter().any(|s| s == "hash_set") {
-                                    IterKind::HashSetIter
-                                } else {
-                                    IterKind::SliceIter
-                                };
-                                return Ok(ParamShape::IterState {
-                                    kind,
-                                    elem,
-                                    val_elem: None,
-                                });
-                            }
-                        }
-                    }
+                if let Some(shape) = iter_param_shape(&type_ref.elem, true, user_types) {
+                    return shape;
                 }
                 if let Type::Path(tp) = type_ref.elem.as_ref() {
                     if tp.qself.is_none() && tp.path.segments.len() == 1 {
@@ -1111,6 +1158,9 @@ here doesn't fit; pass an owned form instead.",
             let seg = tp.path.segments.last().unwrap();
             let name = seg.ident.to_string();
             let is_single_seg = tp.path.segments.len() == 1;
+            if let Some(shape) = iter_param_shape(ty, false, user_types) {
+                return shape;
+            }
             if let Some(container) = Container::recognize(ty, seg)? {
                 let elem = |t: &Type| classify_param_elem(t, user_types);
                 return Ok(match container {
@@ -1170,6 +1220,36 @@ here doesn't fit; pass an owned form instead.",
             "verus_spec_check: unsupported parameter type.",
         )),
     }
+}
+
+/// A std collection iterator with its type arguments; `None` for other types.
+fn iter_param_shape(
+    ty: &Type,
+    by_mut: bool,
+    user_types: &HashSet<String>,
+) -> Option<Result<ParamShape, Error>> {
+    let Type::Path(tp) = ty else { return None };
+    let seg = tp.path.segments.last()?;
+    if user_types.contains(&seg.ident.to_string()) {
+        return None;
+    }
+    let kind = IterKind::recognize(&tp.path)?;
+    let args = &seg.arguments;
+    let (elem, val_elem) = if kind.is_map() {
+        let (k, v) = first_two_type_args(args)?;
+        (k, Some(v))
+    } else {
+        (first_type_arg(args)?, None)
+    };
+    let val_elem = val_elem.map(|v| classify_param_elem(v, user_types)).transpose();
+    Some(classify_param_elem(elem, user_types).and_then(|elem| {
+        Ok(ParamShape::IterState {
+            kind,
+            elem,
+            val_elem: val_elem?,
+            by_mut,
+        })
+    }))
 }
 
 /// A std/vstd container recognized by its last path segment, with its type arguments.
@@ -1307,6 +1387,8 @@ pub enum ReturnShape {
     OwnedOptionOrdering,
     /// 2-tuple return; larger arities are rejected.
     Tuple2(Box<ReturnShape>, Box<ReturnShape>),
+    /// Std collection iterator, drained into a `Vec` right after the call to resolve `remaining()`.
+    Iter,
 }
 
 pub fn classify_return(
@@ -1391,6 +1473,9 @@ pub fn classify_return(
             let name = seg.ident.to_string();
             // Multi-segment paths would need resolution to be user types.
             let is_single_seg = tp.path.segments.len() == 1;
+            if IterKind::recognize(&tp.path).is_some() && !user_types.contains(&name) {
+                return Ok(ReturnShape::Iter);
+            }
             if let Some(container) = Container::recognize(ty, seg)? {
                 let elem = |t: &Type| classify_param_elem(t, user_types);
                 return Ok(match container {

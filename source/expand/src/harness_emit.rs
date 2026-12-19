@@ -40,6 +40,9 @@ fn mutable_return_snapshot_let(shape: &ReturnShape, binding: &Ident) -> TokenStr
                 );
             }
         }
+        ReturnShape::Iter => quote! {
+            let #binding: ::std::vec::Vec<_> = #binding.collect();
+        },
         _ => TokenStream2::new(),
     }
 }
@@ -716,8 +719,9 @@ the return value to be a sample-able runtime value.",
         if let Some(snap) = shape.pre_call_view_snapshot(id) {
             tables.pre_view_for.insert(id.to_string(), snap);
         }
-        if let Some(remaining) = shape.remaining_form(id) {
+        if let Some((remaining, old_remaining)) = shape.remaining_forms(id) {
             tables.remaining_form.insert(id.to_string(), remaining);
+            tables.remaining_form.insert(format!("__vcheck_pre_{}", id), old_remaining);
         }
         let inner: &ParamShape = match shape {
             ParamShape::MutRef(i) => i.as_ref(),
@@ -780,6 +784,9 @@ the return value to be a sample-able runtime value.",
         };
         if let Some(kind) = kind {
             tables.map_set_shaped_idents.insert(id.to_string(), kind);
+        }
+        if let ReturnShape::Iter = return_shape {
+            tables.remaining_form.insert(id.to_string(), quote! { #id.as_slice() });
         }
     }
 

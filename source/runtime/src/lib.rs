@@ -528,10 +528,10 @@ where
     set.iter().cloned().map(f).collect()
 }
 
-// `IteratorSpec::remaining()`: suffix from the sampled `(cursor, items)` state.
+// `Seq<&T>::unref()`.
 #[doc(hidden)]
-pub fn __vcheck_iter_remaining<'a, T>(state: (i64, &'a [T])) -> &'a [T] {
-    &state.1[state.0 as usize..]
+pub fn __vcheck_unref<T: Clone>(refs: &[&T]) -> Vec<T> {
+    refs.iter().map(|r| (*r).clone()).collect()
 }
 
 // `IteratorSpec::produces()`: a fully drained iterator produced every remaining item.
