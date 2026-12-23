@@ -12,7 +12,7 @@
         pkgs = nixpkgs.legacyPackages.${system};
 
         # Pin the verus version that matches the overlay + version pins
-        verusVersion = "0.2026.12.13.c2ee748";
+        verusVersion = "0.2026.12.20.7c69201";
 
         # Additional pinned verus releases, exposed as packages
         # (`nix build .#verus-0308`) and dev shells
@@ -29,10 +29,10 @@
 
         # SHA-256 hashes for each platform's release zip
         srcHashes = {
-          "0.2026.12.13.c2ee748" = {
-            "arm64-macos" = "sha256-KVafqaYPBp0Z5B6Sgm127CWKSZ61N9U7LAB5CwiVnA8=";
-            "x86-linux" = "sha256-omtfw/x1kzRUwiTkFeX+03YXXDQ90w8cmpnWN8cvfmM=";
-            "x86-macos" = "sha256-xS+m86i0g7ufFFy7+gLXztzAX7eO9DRX5NSP6+YsdzY=";
+          "0.2026.12.20.7c69201" = {
+            "arm64-macos" = "sha256-SfsUx9m3n1+uHa7W97Auz+x3gSZkqirpmLOf9/YXbsw=";
+            "x86-linux" = "sha256-+LoUNM4EI4JFPWptSbWBo6wgapLP+DgdVMxbeiurIgA=";
+            "x86-macos" = "sha256-TNetHy0wp0UYhH21xaa4tas1lRVHfYMKSARhOfS+0dQ=";
           };
           "0.2026.03.08.23dc6e7" = {
             "arm64-macos" = "";
