@@ -8,6 +8,25 @@ use bolero_generator::prelude::*;
 
 use crate::DEFAULT_COLLECTION_MAX;
 
+/// The upper bound of the lengths of the collections that the generators produce
+static COLLECTION_MAX: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(DEFAULT_COLLECTION_MAX);
+
+/// The upper bound of the lengths of the collections (`Vec`, `String`, `HashMap`, ...)
+/// that the generators produce: [`DEFAULT_COLLECTION_MAX`], unless a Kani harness with
+/// `#[vcheck(mode = "kani", collection_max = N)]` set it to `N`.
+pub fn collection_max() -> usize {
+    COLLECTION_MAX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sets [`collection_max`]. A Kani harness with `collection_max = N` calls this before it
+/// builds its generators; Kani checks each harness on its own, so the bound does not leak
+/// into other harnesses. Not called outside Kani, where harnesses share the process.
+#[doc(hidden)]
+pub fn __set_collection_max(n: usize) {
+    COLLECTION_MAX.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// RPITIT so impls need not name bolero's unnameable combinator types.
 pub trait VcheckGen: Sized {
     fn vcheck_gen() -> impl ValueGenerator<Output = Self>;
@@ -121,7 +140,7 @@ impl<T: VcheckGen + TypeGenerator> VcheckGen for Vec<T> {
     fn vcheck_gen() -> impl ValueGenerator<Output = Self> {
         let base = produce::<Vec<T>>()
             .with()
-            .len(0usize..=DEFAULT_COLLECTION_MAX)
+            .len(0usize..=collection_max())
             .values(T::vcheck_gen());
         // ZST vecs also sample boundary lengths so pairs cross `usize::MAX` combined length.
         (produce::<u8>(), base).map_gen(|(selector, small): (u8, Vec<T>)| {
@@ -197,7 +216,7 @@ where
     fn vcheck_gen() -> impl ValueGenerator<Output = Self> {
         produce::<HashMap<K, V>>()
             .with()
-            .len(0usize..=DEFAULT_COLLECTION_MAX)
+            .len(0usize..=collection_max())
             .keys(K::vcheck_gen())
             .values(V::vcheck_gen())
     }
@@ -210,7 +229,7 @@ where
     fn vcheck_gen() -> impl ValueGenerator<Output = Self> {
         produce::<HashSet<T>>()
             .with()
-            .len(0usize..=DEFAULT_COLLECTION_MAX)
+            .len(0usize..=collection_max())
             .values(T::vcheck_gen())
     }
 }
@@ -223,7 +242,7 @@ where
     fn vcheck_gen() -> impl ValueGenerator<Output = Self> {
         produce::<BTreeMap<K, V>>()
             .with()
-            .len(0usize..=DEFAULT_COLLECTION_MAX)
+            .len(0usize..=collection_max())
             .keys(K::vcheck_gen())
             .values(V::vcheck_gen())
     }
@@ -236,7 +255,7 @@ where
     fn vcheck_gen() -> impl ValueGenerator<Output = Self> {
         produce::<BTreeSet<T>>()
             .with()
-            .len(0usize..=DEFAULT_COLLECTION_MAX)
+            .len(0usize..=collection_max())
             .values(T::vcheck_gen())
     }
 }
@@ -248,7 +267,7 @@ where
 {
     produce::<HashMap<T, usize>>()
         .with()
-        .len(0usize..=DEFAULT_COLLECTION_MAX)
+        .len(0usize..=collection_max())
         .keys(T::vcheck_gen())
         .values(0usize..=count_max as usize)
 }

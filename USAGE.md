@@ -204,6 +204,34 @@ cargo test                                                 # run tests
 
 Environment variables to tune kani include `VERUS_SPEC_CHECK_KANI_TIMEOUT=<secs>` caps the kani run, and `VERUS_SPEC_CHECK_KANI_QUIET=1` routes the report to stderr.
 
+Kani unrolls loops and recursion. When the code under test loops or recurses, e.g. a
+recursive spec fn, bound the unrolling with `unwind = N`, which the harness carries as
+`#[kani::unwind(N)]`:
+
+```rust
+#[vcheck(mode = "kani", unwind = 34)]
+pub assume_specification[u32::trailing_zeros](i: u32) -> (r: u32)
+    ensures r == tz(i),
+;
+```
+
+Kani checks that the bound suffices: if a loop or recursion needs more than `N`
+iterations, the harness fails with an unwinding assertion instead of passing.
+
+Generated collections (`Vec`, slices, `String`, `HashMap`, ...) have up to 16 elements,
+so code that loops over them needs `unwind` of at least 17 or 18. Under Kani,
+`collection_max = N` lowers that length bound, which makes such harnesses much faster.
+Kani then checks the contract for all collections of at most `N` elements:
+
+```rust
+#[vcheck(mode = "kani", T = u8, A = std::alloc::Global, unwind = 6, collection_max = 4)]
+pub assume_specification<T, A: Allocator>[Vec::push](vec: &mut Vec<T, A>, value: T)
+    ensures final(vec)@ == old(vec)@.push(value),
+;
+```
+
+`collection_max` applies only to Kani's checks; `cargo test` keeps the default bound.
+
 ### Opaque types with uninterpreted views
 Some specifications are stated over an opaque type (e.g. a bignum from an external crate)
 through an `uninterp` view function. verus-spec-check can neither sample the opaque type

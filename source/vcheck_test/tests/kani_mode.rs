@@ -1,7 +1,7 @@
 mod common;
 use common::*;
 
-// Pins `requires` lowering to `kani::assume` and the i128 spec-int model.
+// Pins `requires` lowering to `kani::assume` and the 256-bit spec-int model.
 test_kani_one_file! {
     #[test] kani_proves_clean_contract vcheck_code! {
         #[vcheck(mode = "kani")]
@@ -19,6 +19,18 @@ test_kani_one_file! {
                 r <= 0x1FFFE,
         {
             a as u32 + b as u32
+        }
+    } => KaniOutcome::Proves
+}
+
+// The product of two `u64`s exceeds `i128` but fits the 256-bit model of `int`.
+test_kani_one_file! {
+    #[test] kani_proves_contract_beyond_i128 vcheck_code! {
+        #[vcheck(mode = "kani")]
+        fn widening_mul(x: u64, y: u64) -> (r: u128)
+            ensures r == x * y,
+        {
+            x as u128 * y as u128
         }
     } => KaniOutcome::Proves
 }
@@ -73,4 +85,54 @@ test_bolero_one_file! {
             x
         }
     } => HarnessOutcome::Pass { harnesses: 1 }
+}
+
+// `unwind = N` bounds the loop; 6 iterations need a bound of 7.
+test_kani_one_file! {
+    #[test] kani_unwind_bounds_loop vcheck_code! {
+        #[vcheck(mode = "kani", unwind = 7)]
+        fn count_up(x: u8) -> (r: u8)
+            requires x <= 6,
+            ensures r == x,
+        {
+            let mut r = 0u8;
+            while r < x {
+                r += 1;
+            }
+            r
+        }
+    } => KaniOutcome::Proves
+}
+
+// A bound that is too small fails the unwinding assertion instead of passing.
+test_kani_one_file! {
+    #[test] kani_unwind_too_small_fails vcheck_code! {
+        #[vcheck(mode = "kani", unwind = 3)]
+        fn count_up_short(x: u8) -> (r: u8)
+            requires x <= 6,
+            ensures r == x,
+        {
+            let mut r = 0u8;
+            while r < x {
+                r += 1;
+            }
+            r
+        }
+    } => KaniOutcome::Refutes
+}
+
+// `collection_max = N` bounds the generated `Vec`, so `unwind` can stay small.
+test_kani_one_file! {
+    #[test] kani_collection_max_bounds_vec vcheck_code! {
+        #[vcheck(mode = "kani", unwind = 6, collection_max = 4)]
+        fn count_elems(v: Vec<u8>) -> (r: usize)
+            ensures r == v.len(),
+        {
+            let mut r = 0usize;
+            while r < v.len() {
+                r += 1;
+            }
+            r
+        }
+    } => KaniOutcome::Proves
 }

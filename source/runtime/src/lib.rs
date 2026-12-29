@@ -42,7 +42,12 @@ mod cov_mir;
 pub mod spec_int;
 #[cfg(kani)]
 #[path = "spec_int_kani.rs"]
-pub mod spec_int; // i128 under kani: CBMC cannot unwind BigInt's heap loops
+pub mod spec_int; // sign + 256-bit magnitude under kani: CBMC cannot unwind BigInt's heap loops
+// tested against the BigInt implementation
+#[cfg(all(test, not(kani)))]
+#[path = "spec_int_kani.rs"]
+#[allow(dead_code)]
+mod spec_int_kani;
 
 #[doc(hidden)]
 pub use spec_int as __vcheck_int;

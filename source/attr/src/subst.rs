@@ -54,6 +54,9 @@ impl Subst {
     }
 }
 
+/// The keys of `#[vcheck(...)]` that select options rather than bind generic parameters
+pub const VCHECK_OPTION_KEYS: &[&str] = &["mode", "backend", "miri", "unwind", "collection_max"];
+
 /// Parses `#[vcheck(K = T, ...)]`; `None` for bare `#[vcheck]`. Type-vs-const is decided later from the item's generics.
 pub fn parse_marker_subst(attr: &Attribute) -> Option<Subst> {
     let tokens = match &attr.meta {
@@ -102,6 +105,11 @@ pub fn parse_marker_subst(attr: &Attribute) -> Option<Subst> {
     let mut map = HashMap::new();
     let mut consts = HashMap::new();
     for p in pairs {
+        // The options of `#[vcheck(...)]` are not generic arguments: substituting them
+        // would replace a parameter or variable of the same name in the contract.
+        if VCHECK_OPTION_KEYS.contains(&p.key.to_string().as_str()) {
+            continue;
+        }
         // Prefer Type; `N = 4` fails it and falls to Expr.
         let v_ts = p.value.clone();
         if let Ok(ty) = verus_syn::parse2::<Type>(v_ts.clone()) {
@@ -457,4 +465,21 @@ pub fn resolve_type_under(ty: &Type, subst: &Subst) -> Type {
 pub fn suggest_default_type(_param: &Ident, bounds: &[String]) -> Type {
     let _ = bounds;
     verus_syn::parse_quote!(u32)
+}
+
+#[cfg(test)]
+mod option_key_tests {
+    use super::*;
+
+    /// The options of `#[vcheck(...)]` select how the harness runs; they do not bind
+    /// generic parameters, so they must not replace a parameter of the same name.
+    #[test]
+    fn options_are_not_substitutions() {
+        let attr: Attribute = verus_syn::parse_quote! {
+            #[vcheck(mode = "kani", T = u8, N = 3, unwind = 34, collection_max = 4, miri = "skip", backend = "bolero")]
+        };
+        let s = parse_marker_subst(&attr).unwrap();
+        assert_eq!(s.map.keys().collect::<Vec<_>>(), vec!["T"]);
+        assert_eq!(s.consts.keys().collect::<Vec<_>>(), vec!["N"]);
+    }
 }
