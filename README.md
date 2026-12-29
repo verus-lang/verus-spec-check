@@ -100,9 +100,9 @@ edition = "2021"
 path = "src/lib.rs"
 
 [dependencies]
-vstd = "=0.0.0-2026-12-20-0236"
-verus_spec_check = { git = "https://github.com/verus-lang/verus-spec-check", tag = "verus-2026-12-20" }
-verus_spec_check_vstd_ext = { git = "https://github.com/verus-lang/verus-spec-check", tag = "verus-2026-12-20" }
+vstd = "=0.0.0-2026-12-27-0304"
+verus_spec_check = { git = "https://github.com/verus-lang/verus-spec-check", tag = "verus-2026-12-27" }
+verus_spec_check_vstd_ext = { git = "https://github.com/verus-lang/verus-spec-check", tag = "verus-2026-12-27" }
 
 [package.metadata.verus]
 verify = true
@@ -110,12 +110,12 @@ verify = true
 # substitutes the verus-spec-check overlay for the stock verus_builtin_macros,
 # which is what makes `verus!` process the #[vcheck] attribute
 [patch.crates-io]
-verus_builtin_macros = { git = "https://github.com/verus-lang/verus-spec-check", tag = "verus-2026-12-20" }
+verus_builtin_macros = { git = "https://github.com/verus-lang/verus-spec-check", tag = "verus-2026-12-27" }
 ```
 
 Keep the `=` in the `vstd` requirement, as each release is built against
 exactly one `vstd` version. The Verus binary must come from the same release, e.g.
-`0.2026.12.20.7c69201` for
+`0.2026.12.27.fb52791` for
 the tag above. Download it from the
 [Verus releases](https://github.com/verus-lang/verus/releases), or run
 `nix develop` in a checkout of the tag.
